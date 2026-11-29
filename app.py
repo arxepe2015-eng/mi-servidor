@@ -196,13 +196,21 @@ def enviar_push_a_usuario(usuario_id, payload):
         if conn:
             conn.close()
 
-def init_db():
+_init_conn = None
+
+def _init_db_una_vez():
+    global _init_conn
     if not DATABASE_URL:
         print("ADVERTENCIA: No se ha configurado DATABASE_URL.")
         return
     
     conn = get_db()
+    _init_conn = conn
     cursor = conn.cursor()
+    # Si hay otra copia de la app arrancando a la vez (despliegue de Render con la vieja aún viva),
+    # se espera en cola en vez de pelearse por los bloqueos de las tablas.
+    cursor.execute("SET LOCAL lock_timeout = '20s'")
+    cursor.execute("SELECT pg_advisory_xact_lock(727272)")
     
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS usuarios (
@@ -324,7 +332,23 @@ def init_db():
         CREATE TABLE IF NOT EXISTS stickers (
             id SERIAL PRIMARY KEY,
             usuario_id TEXT NOT NULL,
-            data TEXT NOT NULL,
+            data TEXT,
+            fecha TIMESTAMP DEFAULT (NOW() AT TIME ZONE 'utc')
+        )
+    ''')
+    # Un sticker se guarda UNA vez; los mensajes solo llevan su número. "origen_id" = copia guardada de otra persona
+    # (sin repetir la imagen). "coleccion" = sale en el panel de stickers del usuario.
+    cursor.execute("ALTER TABLE stickers ALTER COLUMN data DROP NOT NULL")
+    cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS coleccion BOOLEAN DEFAULT TRUE")
+    cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS origen_id INTEGER")
+    cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS hash TEXT")
+    cursor.execute("UPDATE stickers SET hash = md5(data) WHERE hash IS NULL AND data IS NOT NULL")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_stickers_usuario_hash ON stickers (usuario_id, hash)")
+    cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS sticker_id INTEGER")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_mensajes_sticker ON mensajes (sticker_id) WHERE sticker_id IS NOT NULL")
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS migraciones (
+            nombre TEXT PRIMARY KEY,
             fecha TIMESTAMP DEFAULT (NOW() AT TIME ZONE 'utc')
         )
     ''')
@@ -347,6 +371,24 @@ def init_db():
     conn.commit()
     cursor.close()
     conn.close()
+
+def init_db():
+    # Un "deadlock" o un bloqueo largo al arrancar no debe tumbar el servidor: se reintenta.
+    ultimo = None
+    for intento in range(6):
+        try:
+            _init_db_una_vez()
+            return
+        except (psycopg2.errors.DeadlockDetected, psycopg2.errors.LockNotAvailable, psycopg2.errors.SerializationFailure) as e:
+            ultimo = e
+            print('init_db: bloqueo en la base de datos, reintento', intento + 1, '/ 6:', type(e).__name__)
+            try:
+                if _init_conn is not None:
+                    _init_conn.close()
+            except Exception:
+                pass
+            time.sleep(2 + intento * 2)
+    raise ultimo
 
 if DATABASE_URL:
     init_db()
@@ -3260,7 +3302,7 @@ HTML_LAYOUT = """
             if (!menu) return;
             const msgSel = cacheMensajes[messageId];
             const esMio = !!(msgSel && miUsuario && msgSel.emisor === miUsuario.id);
-            const esTexto = !!(msgSel && !(msgSel.texto && (msgSel.texto.startsWith('<img') || msgSel.texto.startsWith('📁 <a') || msgSel.texto.startsWith('sticker:data:image/'))));
+            const esTexto = !!(msgSel && !(msgSel.texto && (msgSel.texto.startsWith('<img') || msgSel.texto.startsWith('📁 <a') || msgSel.texto.startsWith('sticker:'))));
             const ver = (id, v) => { const b = document.getElementById(id); if (b) b.style.display = v ? 'block' : 'none'; };
             ver('menuBtnGuardarSticker', !!(msgSel && stickerDeTexto(msgSel.texto)));
             ver('menuBtnReenviar', !!msgSel);
@@ -3386,8 +3428,12 @@ HTML_LAYOUT = """
         window.addEventListener('scroll', cerrarMenuMensaje, true);
         window.addEventListener('resize', cerrarMenuMensaje);
 
-        const STICKER_MSG_RE = /^sticker:(data:image\/(?:png|webp|gif|jpeg);base64,[A-Za-z0-9+\/=]+)$/;
+        const STICKER_REF_RE = /^sticker:(\\d+)\\.([0-9a-f]{16})$/;
+        const STICKER_MSG_RE = /^sticker:(data:image\\/(?:png|webp|gif|jpeg);base64,[A-Za-z0-9+\\/=]+)$/;
+        // Devuelve la dirección de la imagen de un mensaje-sticker (o null). El mensaje solo guarda "sticker:NUMERO.FIRMA".
         function stickerDeTexto(texto) {
+            const r = STICKER_REF_RE.exec(texto || '');
+            if (r) return '/sticker/' + r[1] + '.' + r[2];
             const m = STICKER_MSG_RE.exec(texto || '');
             return m ? m[1] : null;
         }
@@ -3403,7 +3449,7 @@ HTML_LAYOUT = """
             }
             // La URL continúa hasta el primer espacio. Esto conserva rutas e IDs,
             // por ejemplo la URL completa de un vídeo de YouTube.
-            const urlRegex = /https?:\/\/[^\s]+/gi;
+            const urlRegex = /https?:\\/\\/[^\\s]+/gi;
             return texto.replace(urlRegex, function(url) {
                 let urlLimpia = url;
                 let puntuacionFinal = '';
@@ -3420,7 +3466,7 @@ HTML_LAYOUT = """
 
         function snippetDeMensaje(texto) {
             if (!texto) return '';
-            if (texto.startsWith('sticker:data:image/')) return '🏷️ Sticker';
+            if (texto.startsWith('sticker:')) return '🏷️ Sticker';
             if (texto.startsWith('<img')) return '📷 Foto';
             if (texto.startsWith('📁 <a')) return '📁 Archivo adjunto';
             return texto;
@@ -3574,7 +3620,7 @@ HTML_LAYOUT = """
             if (!id || !miUsuario) return;
             const msg = cacheMensajes[id];
             if (!msg) return;
-            if (msg.texto && (msg.texto.startsWith('<img') || msg.texto.startsWith('📁 <a') || msg.texto.startsWith('sticker:data:image/'))) {
+            if (msg.texto && (msg.texto.startsWith('<img') || msg.texto.startsWith('📁 <a') || msg.texto.startsWith('sticker:'))) {
                 alert('No se pueden editar fotos, stickers ni archivos, solo mensajes de texto.');
                 return;
             }
@@ -3918,7 +3964,7 @@ HTML_LAYOUT = """
 
             if (data.emisor !== miUsuario.id && !pushSubscriptionActiva && Notification.permission === "granted") {
                 let prevText = data.texto;
-                if(prevText.startsWith('sticker:data:image/')) prevText = '🏷️ Sticker';
+                if(prevText.startsWith('sticker:')) prevText = '🏷️ Sticker';
                 else if(prevText.startsWith('<img')) prevText = '📷 Foto adjunta';
                 else if(prevText.startsWith('📁 <a')) prevText = '📁 Archivo adjunto';
                 new Notification("Mensaje de " + (data.nombreEmisor || data.nombreemisor), { body: prevText });
@@ -4279,14 +4325,14 @@ HTML_LAYOUT = """
                 const it = document.createElement('div');
                 it.className = 'stk-item';
                 const im = document.createElement('img');
-                im.src = st.data;
+                im.src = '/sticker/' + st.id + '.' + st.sig;
                 const x = document.createElement('div');
                 x.className = 'stk-x';
                 x.textContent = '×';
                 it.appendChild(im); it.appendChild(x);
                 it.onclick = () => {
                     if (stkBorrando) socket.emit('borrar_sticker', { usuario_id: miUsuario.id, id: st.id });
-                    else enviarSticker(st.data);
+                    else enviarSticker(st);
                 };
                 g.appendChild(it);
             });
@@ -4299,11 +4345,11 @@ HTML_LAYOUT = """
             document.getElementById('stkNota').innerText = stkBorrando ? 'Toca un sticker para borrarlo.' : 'Toca uno para enviarlo. Los animados (GIF o WebP animado) se siguen moviendo.';
         }
 
-        function enviarSticker(dataUrl) {
-            if (!contactoActivo || !stickerDeTexto('sticker:' + dataUrl)) return;
+        function enviarSticker(st) {
+            if (!contactoActivo || !st) return;
             cerrarStickers();
-            // Solo viaja "sticker:" + los datos de la imagen; nada de etiquetas ni estilos.
-            enviarMensajeAdjunto('sticker:' + dataUrl);
+            // Solo viaja una referencia corta ("sticker:NUMERO.FIRMA"); la imagen ya está guardada en el servidor.
+            enviarMensajeAdjunto('sticker:' + st.id + '.' + st.sig);
         }
 
         function leerComoDataUrl(file) {
@@ -4336,7 +4382,7 @@ HTML_LAYOUT = """
             const archivos = Array.from(input.files || []);
             input.value = '';
             for (const f of archivos) {
-                if (!/^image\/(png|webp|gif|jpeg)$/.test(f.type)) { alert('"' + f.name + '": solo PNG, WebP, GIF o JPG.'); continue; }
+                if (!/^image\\/(png|webp|gif|jpeg)$/.test(f.type)) { alert('"' + f.name + '": solo PNG, WebP, GIF o JPG.'); continue; }
                 let d = await leerComoDataUrl(f);
                 if (d.length > STK_MAX_CHARS) {
                     if (f.type === 'image/gif') { alert('"' + f.name + '" es un GIF demasiado pesado (máx. ~600 KB).'); continue; }
@@ -4354,9 +4400,9 @@ HTML_LAYOUT = """
             const id = mensajeSeleccionadoParaEliminar;
             cerrarMenuMensaje();
             const msg = cacheMensajes[id];
-            const d = msg ? stickerDeTexto(msg.texto) : null;
-            if (!d) return;
-            socket.emit('agregar_sticker', { usuario_id: miUsuario.id, data: d });
+            if (!msg || !stickerDeTexto(msg.texto)) return;
+            if (STICKER_REF_RE.test(msg.texto)) socket.emit('guardar_sticker_de_mensaje', { usuario_id: miUsuario.id, texto: msg.texto });
+            else socket.emit('agregar_sticker', { usuario_id: miUsuario.id, data: stickerDeTexto(msg.texto) });
         }
 
         socket.on('stickers_cargados', (res) => {
@@ -4405,14 +4451,14 @@ HTML_LAYOUT = """
         function imagenDePegado(dt) {
             if (!dt) return null;
             const archivos = Array.from(dt.files || []);
-            let f = archivos.find(a => /^image\/(png|webp|gif|jpeg)$/.test(a.type));
+            let f = archivos.find(a => /^image\\/(png|webp|gif|jpeg)$/.test(a.type));
             if (f) return Promise.resolve(f);
             const items = Array.from(dt.items || []);
-            const it = items.find(i => i.kind === 'file' && /^image\/(png|webp|gif|jpeg)$/.test(i.type));
+            const it = items.find(i => i.kind === 'file' && /^image\\/(png|webp|gif|jpeg)$/.test(i.type));
             if (it && it.getAsFile()) return Promise.resolve(it.getAsFile());
             const html = dt.getData ? dt.getData('text/html') : '';
             if (html) {
-                const m = /<img[^>]+src=["'](data:image\/(?:png|webp|gif|jpeg);base64,[A-Za-z0-9+\/=]+)["']/i.exec(html);
+                const m = /<img[^>]+src=["'](data:image\\/(?:png|webp|gif|jpeg);base64,[A-Za-z0-9+\\/=]+)["']/i.exec(html);
                 if (m) return fetch(m[1]).then(r => r.blob()).then(b => new File([b], 'sticker', { type: b.type }));
             }
             return null;
@@ -4420,7 +4466,7 @@ HTML_LAYOUT = """
         function pareceTextoEnriquecido(dt) {
             const tipos = Array.from((dt && dt.types) || []).map(t => String(t).toLowerCase());
             const t = (dt && dt.getData) ? (dt.getData('text/plain') || '') : '';
-            return tipos.some(x => x.indexOf('rtfd') !== -1 || x.indexOf('rtf') !== -1) && (!t.trim() || /RTFD|\.rtf/i.test(t));
+            return tipos.some(x => x.indexOf('rtfd') !== -1 || x.indexOf('rtf') !== -1) && (!t.trim() || /RTFD|\\.rtf/i.test(t));
         }
         async function mandarImagenPegada(promesa) {
             try {
@@ -4432,7 +4478,10 @@ HTML_LAYOUT = """
                     d = await reducirSticker(d);
                     if (!d || d.length > STK_MAX_CHARS) { alert('El sticker es demasiado pesado.'); return; }
                 }
-                if (stickerDeTexto('sticker:' + d)) enviarMensajeAdjunto('sticker:' + d);
+                // La imagen se sube una vez al servidor (sin añadirla a mis stickers) y el mensaje lleva solo su número.
+                socket.emit('agregar_sticker', { usuario_id: miUsuario.id, data: d, coleccion: false }, (r) => {
+                    if (r && r.id) enviarMensajeAdjunto('sticker:' + r.id + '.' + r.sig);
+                });
             } catch (e) { console.warn('sticker pegado', e); }
         }
         function manejarPegado(e) {
@@ -4453,7 +4502,7 @@ HTML_LAYOUT = """
         });
         // Red de seguridad: si aun así se cuela texto con RTFD, se borra del cuadro.
         _inputMsg.addEventListener('input', () => {
-            if (/RTFD|\.rtf$/i.test(_inputMsg.value) && _inputMsg.value.length < 400) _inputMsg.value = '';
+            if (/RTFD|\\.rtf$/i.test(_inputMsg.value) && _inputMsg.value.length < 400) _inputMsg.value = '';
         });
 
         document.getElementById('messageInput').addEventListener('keypress', (e) => {
@@ -5909,7 +5958,7 @@ def editar_mensaje(data):
             emit('editar_mensaje_resultado', {'exito': False, 'mensaje': 'Solo puedes editar tus propios mensajes.'})
             return
         texto_anterior = msg['texto'] or ''
-        if texto_anterior.startswith('<img') or texto_anterior.startswith('📁 <a') or texto_anterior.startswith('sticker:data:image/'):
+        if texto_anterior.startswith('<img') or texto_anterior.startswith('📁 <a') or texto_anterior.startswith('sticker:'):
             emit('editar_mensaje_resultado', {'exito': False, 'mensaje': 'No se pueden editar fotos ni archivos.'})
             return
 
@@ -6172,6 +6221,21 @@ def _procesar_mensaje_nuevo(data):
     # Lo usan tanto el socket (mensaje_enviado) como la respuesta rápida desde una notificación.
     es_grupo = data.get('esGrupo', 0)
     clave_chat = data['receptor'] if es_grupo else "_".join(sorted([data['emisor'], data['receptor']]))
+    sticker_id = None
+    if isinstance(data.get('texto'), str) and data['texto'].startswith('sticker:'):
+        # Un sticker viaja como referencia firmada ('sticker:ID.FIRMA'); cualquier otra cosa que empiece así se rechaza.
+        _c0 = get_db()
+        try:
+            _k0 = _c0.cursor()
+            _t = _normalizar_texto_sticker(_k0, data['emisor'], data['texto'])
+            _c0.commit()
+            _k0.close()
+        finally:
+            _c0.close()
+        if not _t:
+            return
+        data['texto'] = _t
+        sticker_id = int(_t[8:].split('.', 1)[0])
     reenviado_de = data.get('reenviadoDe')
     reenviado_de = str(reenviado_de).strip()[:60] if isinstance(reenviado_de, str) and reenviado_de.strip() else None
 
@@ -6184,6 +6248,8 @@ def _procesar_mensaje_nuevo(data):
     """, (clave_chat, data['emisor'], data['receptor'], data['texto'], data['nombreEmisor'], es_grupo,
           data.get('respondeAId'), data.get('respondeATexto'), data.get('respondeANombre'), data.get('respondeAEmisorId'), reenviado_de))
     saved = cursor.fetchone()
+    if sticker_id:
+        cursor.execute("UPDATE mensajes SET sticker_id = %s WHERE id = %s", (sticker_id, saved['id']))
     conn.commit()
     cursor.close()
     conn.close()
@@ -6227,7 +6293,7 @@ def _procesar_mensaje_nuevo(data):
         push_title = 'Mensaje de ' + data['nombreEmisor']
 
     push_body = data['texto'] or 'Nuevo mensaje'
-    if push_body.startswith('sticker:data:image/'):
+    if push_body.startswith('sticker:'):
         push_body = '🏷️ Sticker'
     elif push_body.startswith('<img'):
         push_body = '📷 Foto adjunta'
@@ -6275,12 +6341,81 @@ def _procesar_mensaje_nuevo(data):
         socketio.start_background_task(enviar_push_a_usuario, recipient_id, payload_dest)
 
 STICKER_RE = re.compile(r'^data:image/(png|webp|gif|jpeg);base64,[A-Za-z0-9+/=]+$')
+STICKER_REF_RE = re.compile(r'^sticker:(\d+)\.([0-9a-f]{16})$')
+STICKER_LEGADO_RE = re.compile(r'^sticker:(data:image/(?:png|webp|gif|jpeg);base64,[A-Za-z0-9+/=]+)$')
+GIF_IMG_RE = re.compile(r'^<img [^>]*src="(data:image/gif;base64,[A-Za-z0-9+/=]+)"')
 MAX_STICKER_CHARS = 900_000
 MAX_STICKERS_USUARIO = 80
 
+def _firma_sticker(sid):
+    return hmac.new(_secreto_tokens(), ('sticker:%d' % int(sid)).encode('ascii'), hashlib.sha256).hexdigest()[:16]
+
+def _texto_sticker(sid):
+    return 'sticker:%d.%s' % (sid, _firma_sticker(sid))
+
+def _raiz_sticker(cursor, sid):
+    cursor.execute("SELECT id, origen_id FROM stickers WHERE id = %s", (sid,))
+    r = cursor.fetchone()
+    if not r:
+        return None
+    return r['origen_id'] or r['id']
+
+def _registrar_sticker(cursor, uid, data_url, coleccion):
+    """Guarda la imagen una sola vez por usuario (mismo contenido = mismo sticker). Devuelve su id."""
+    h = hashlib.md5(data_url.encode('ascii')).hexdigest()
+    cursor.execute("SELECT id, coleccion FROM stickers WHERE usuario_id = %s AND hash = %s LIMIT 1", (uid, h))
+    r = cursor.fetchone()
+    if r:
+        if coleccion and not r['coleccion']:
+            cursor.execute("UPDATE stickers SET coleccion = TRUE WHERE id = %s", (r['id'],))
+        return r['id']
+    cursor.execute("INSERT INTO stickers (usuario_id, data, hash, coleccion) VALUES (%s, %s, %s, %s) RETURNING id",
+                   (uid, data_url, h, bool(coleccion)))
+    return cursor.fetchone()['id']
+
 def _lista_stickers(cursor, uid):
-    cursor.execute("SELECT id, data FROM stickers WHERE usuario_id = %s ORDER BY id DESC", (uid,))
-    return [{'id': r['id'], 'data': r['data']} for r in cursor.fetchall()]
+    cursor.execute("SELECT id FROM stickers WHERE usuario_id = %s AND coleccion = TRUE ORDER BY id DESC", (uid,))
+    return [{'id': r['id'], 'sig': _firma_sticker(r['id'])} for r in cursor.fetchall()]
+
+def _normalizar_texto_sticker(cursor, uid, texto):
+    """Devuelve el texto definitivo de un mensaje-sticker ('sticker:ID.FIRMA') o None si no es válido.
+    Solo se aceptan referencias firmadas por el servidor; así nadie puede inventar ni apuntar a stickers ajenos."""
+    m = STICKER_REF_RE.match(texto)
+    if m:
+        sid = int(m.group(1))
+        if not hmac.compare_digest(m.group(2), _firma_sticker(sid)):
+            return None
+        cursor.execute("SELECT 1 FROM stickers WHERE id = %s", (sid,))
+        return texto if cursor.fetchone() else None
+    m = STICKER_LEGADO_RE.match(texto)  # clientes antiguos que aún mandan la imagen entera
+    if m and len(m.group(1)) <= MAX_STICKER_CHARS:
+        return _texto_sticker(_registrar_sticker(cursor, uid, m.group(1), False))
+    return None
+
+@app.route('/sticker/<ref>')
+def servir_sticker(ref):
+    try:
+        sid_s, firma = ref.split('.', 1)
+        sid = int(sid_s)
+    except Exception:
+        return ('', 404)
+    if not hmac.compare_digest(firma[:16], _firma_sticker(sid)):
+        return ('', 404)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COALESCE(s.data, o.data) AS data FROM stickers s LEFT JOIN stickers o ON o.id = s.origen_id WHERE s.id = %s", (sid,))
+        r = cursor.fetchone()
+        cursor.close()
+    finally:
+        conn.close()
+    if not r or not r['data']:
+        return ('', 404)
+    cab, _, b64 = r['data'].partition(',')
+    mime = cab[5:].split(';', 1)[0] or 'image/png'
+    resp = Response(base64.b64decode(b64), mimetype=mime)
+    resp.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+    return resp
 
 @socketio.on('obtener_stickers')
 def obtener_stickers(data):
@@ -6300,28 +6435,69 @@ def obtener_stickers(data):
 def agregar_sticker(data):
     uid = (data or {}).get('usuario_id')
     img = (data or {}).get('data')
+    coleccion = (data or {}).get('coleccion', True) is not False
     if not uid or sid_a_usuario.get(request.sid) != uid:
-        return
+        return {'error': 'No autorizado'}
     if not isinstance(img, str) or len(img) > MAX_STICKER_CHARS or not STICKER_RE.match(img):
         emit('sticker_error', {'mensaje': 'Imagen de sticker no válida o demasiado grande.'})
-        return
+        return {'error': 'Imagen no válida'}
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) AS n FROM stickers WHERE usuario_id = %s", (uid,))
-        if cursor.fetchone()['n'] >= MAX_STICKERS_USUARIO:
-            emit('sticker_error', {'mensaje': 'Has llegado al máximo de ' + str(MAX_STICKERS_USUARIO) + ' stickers. Borra alguno.'})
-            cursor.close()
-            return
-        cursor.execute("SELECT 1 FROM stickers WHERE usuario_id = %s AND data = %s", (uid, img))
-        if not cursor.fetchone():
-            cursor.execute("INSERT INTO stickers (usuario_id, data) VALUES (%s, %s)", (uid, img))
-            conn.commit()
+        if coleccion:
+            cursor.execute("SELECT COUNT(*) AS n FROM stickers WHERE usuario_id = %s AND coleccion = TRUE", (uid,))
+            ya = cursor.fetchone()['n']
+            h = hashlib.md5(img.encode('ascii')).hexdigest()
+            cursor.execute("SELECT 1 FROM stickers WHERE usuario_id = %s AND hash = %s AND coleccion = TRUE", (uid, h))
+            if not cursor.fetchone() and ya >= MAX_STICKERS_USUARIO:
+                emit('sticker_error', {'mensaje': 'Has llegado al máximo de ' + str(MAX_STICKERS_USUARIO) + ' stickers. Borra alguno.'})
+                cursor.close()
+                return {'error': 'Máximo'}
+        sid = _registrar_sticker(cursor, uid, img, coleccion)
+        conn.commit()
         lista = _lista_stickers(cursor, uid)
         cursor.close()
     finally:
         conn.close()
-    # Se avisa a todos los dispositivos de la misma cuenta.
+    if coleccion:
+        socketio.emit('stickers_cargados', {'stickers': lista}, room=uid)
+    return {'id': sid, 'sig': _firma_sticker(sid)}
+
+@socketio.on('guardar_sticker_de_mensaje')
+def guardar_sticker_de_mensaje(data):
+    # Guarda en MIS stickers uno recibido, sin copiar la imagen: solo apunta al original.
+    uid = (data or {}).get('usuario_id')
+    m = STICKER_REF_RE.match(str((data or {}).get('texto') or ''))
+    if not uid or sid_a_usuario.get(request.sid) != uid or not m:
+        return
+    sid = int(m.group(1))
+    if not hmac.compare_digest(m.group(2), _firma_sticker(sid)):
+        return
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        raiz = _raiz_sticker(cursor, sid)
+        if not raiz:
+            cursor.close()
+            return
+        cursor.execute("SELECT hash FROM stickers WHERE id = %s", (raiz,))
+        h = cursor.fetchone()['hash']
+        cursor.execute("SELECT id FROM stickers WHERE usuario_id = %s AND hash = %s LIMIT 1", (uid, h))
+        ya = cursor.fetchone()
+        if ya:
+            cursor.execute("UPDATE stickers SET coleccion = TRUE WHERE id = %s", (ya['id'],))
+        else:
+            cursor.execute("SELECT COUNT(*) AS n FROM stickers WHERE usuario_id = %s AND coleccion = TRUE", (uid,))
+            if cursor.fetchone()['n'] >= MAX_STICKERS_USUARIO:
+                emit('sticker_error', {'mensaje': 'Has llegado al máximo de ' + str(MAX_STICKERS_USUARIO) + ' stickers. Borra alguno.'})
+                cursor.close()
+                return
+            cursor.execute("INSERT INTO stickers (usuario_id, data, hash, origen_id, coleccion) VALUES (%s, NULL, %s, %s, TRUE)", (uid, h, raiz))
+        conn.commit()
+        lista = _lista_stickers(cursor, uid)
+        cursor.close()
+    finally:
+        conn.close()
     socketio.emit('stickers_cargados', {'stickers': lista}, room=uid)
 
 @socketio.on('borrar_sticker')
@@ -6333,13 +6509,83 @@ def borrar_sticker(data):
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("DELETE FROM stickers WHERE id = %s AND usuario_id = %s", (sid_s, uid))
+        cursor.execute("UPDATE stickers SET coleccion = FALSE WHERE id = %s AND usuario_id = %s", (sid_s, uid))
+        # Si ningún mensaje ni copia lo usa, se borra de verdad (libera espacio); si no, solo se oculta del panel.
+        cursor.execute("""
+            DELETE FROM stickers WHERE id = %s AND usuario_id = %s
+              AND NOT EXISTS (SELECT 1 FROM mensajes WHERE sticker_id = %s)
+              AND NOT EXISTS (SELECT 1 FROM stickers o WHERE o.origen_id = %s)
+        """, (sid_s, uid, sid_s, sid_s))
         conn.commit()
         lista = _lista_stickers(cursor, uid)
         cursor.close()
     finally:
         conn.close()
     socketio.emit('stickers_cargados', {'stickers': lista}, room=uid)
+
+def _migrar_stickers_a_referencias():
+    """Una sola vez: los stickers y GIF ya enviados (guardados como base64 dentro del mensaje) pasan a ser
+    una referencia corta. La misma imagen repetida se guarda una vez."""
+    time.sleep(15)  # deja que termine el arranque (y la otra copia, si hay despliegue solapado)
+    try:
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 FROM migraciones WHERE nombre = 'stickers_ref_v1'")
+        if cursor.fetchone():
+            cursor.close(); conn.close()
+            return
+        cursor.close(); conn.close()
+        ultimo = 0
+        total = 0
+        fallos = 0
+        while True:
+          conn = get_db()
+          try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT id, emisor, texto FROM mensajes
+                WHERE id > %s AND (texto LIKE 'sticker:data:image/%%' OR texto LIKE '<img %%src="data:image/gif;base64,%%')
+                ORDER BY id LIMIT 15
+            """, (ultimo,))
+            filas = cursor.fetchall()
+            if not filas:
+                cursor.execute("INSERT INTO migraciones (nombre) VALUES ('stickers_ref_v1') ON CONFLICT DO NOTHING")
+                conn.commit(); cursor.close(); conn.close()
+                break
+            ult_lote = ultimo
+            n_lote = 0
+            for f in filas:
+                ult_lote = f['id']
+                m = STICKER_LEGADO_RE.match(f['texto']) or GIF_IMG_RE.match(f['texto'])
+                if not m or len(m.group(1)) > 4_000_000:
+                    continue
+                nuevo = _registrar_sticker(cursor, f['emisor'], m.group(1), False)
+                ref = _texto_sticker(nuevo)
+                cursor.execute("UPDATE mensajes SET texto = %s, sticker_id = %s WHERE id = %s", (ref, nuevo, f['id']))
+                # Las citas ("respondiendo a...") también guardaban la imagen entera.
+                cursor.execute("UPDATE mensajes SET responde_a_texto = %s WHERE responde_a_id = %s AND (responde_a_texto LIKE 'sticker:data:%%' OR responde_a_texto LIKE '<img%%')", (ref, f['id']))
+                n_lote += 1
+            conn.commit(); cursor.close(); conn.close()
+            ultimo = ult_lote
+            total += n_lote
+            fallos = 0
+            time.sleep(0.2)
+          except (psycopg2.errors.DeadlockDetected, psycopg2.errors.LockNotAvailable, psycopg2.errors.SerializationFailure) as e:
+            # Choque con otra operación: se deshace este lote y se reintenta.
+            fallos += 1
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if fallos > 8:
+                raise
+            time.sleep(3 * fallos)
+        print('Migración de stickers a referencias terminada:', total, 'mensajes')
+    except Exception as e:
+        print('Migración de stickers falló (se reintentará al reiniciar):', repr(e))
+
+if DATABASE_URL:
+    threading.Thread(target=_migrar_stickers_a_referencias, daemon=True).start()
 
 @socketio.on('mensaje_enviado')
 def manejar_mensaje(data):
