@@ -155,14 +155,26 @@ def enviar_push_a_usuario(usuario_id, payload):
                 'keys': {'p256dh': sub['p256dh'], 'auth': sub['auth']},
             }
             try:
-                webpush(
-                    subscription_info=subscription_info,
-                    data=json.dumps(payload, ensure_ascii=False),
-                    vapid_private_key=VAPID_PRIVATE_KEY,
-                    vapid_claims={'sub': VAPID_SUBJECT},
-                    ttl=60,
-                    timeout=5,
-                )
+                try:
+                    # Urgencia alta: Apple/Google la entregan sin retrasarla para ahorrar batería.
+                    webpush(
+                        subscription_info=subscription_info,
+                        data=json.dumps(payload, ensure_ascii=False),
+                        vapid_private_key=VAPID_PRIVATE_KEY,
+                        vapid_claims={'sub': VAPID_SUBJECT},
+                        ttl=3600,
+                        timeout=5,
+                        headers={'Urgency': 'high'},
+                    )
+                except TypeError:
+                    webpush(
+                        subscription_info=subscription_info,
+                        data=json.dumps(payload, ensure_ascii=False),
+                        vapid_private_key=VAPID_PRIVATE_KEY,
+                        vapid_claims={'sub': VAPID_SUBJECT},
+                        ttl=3600,
+                        timeout=5,
+                    )
                 endpoint_host = sub['endpoint'].split('/')[2] if '/' in sub['endpoint'] else sub['endpoint']
                 print(f'Push OK a usuario {usuario_id} via {endpoint_host}', flush=True)
                 _registrar_intento_push(usuario_id, 'OK', endpoint_host)
@@ -346,6 +358,15 @@ def _init_db_una_vez():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_stickers_usuario_hash ON stickers (usuario_id, hash)")
     cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS sticker_id INTEGER")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_mensajes_sticker ON mensajes (sticker_id) WHERE sticker_id IS NOT NULL")
+    # Hasta qué mensaje ha leído CADA persona en cada grupo (la marca "leido" del mensaje es de todos y no sirve en grupos).
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS grupo_leido (
+            grupo_id TEXT NOT NULL,
+            usuario_id TEXT NOT NULL,
+            hasta TIMESTAMP,
+            PRIMARY KEY (grupo_id, usuario_id)
+        )
+    ''')
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS migraciones (
             nombre TEXT PRIMARY KEY,
@@ -2937,6 +2958,11 @@ HTML_LAYOUT = """
                 }
             }
             contactosDelServidor = true;
+            // El chat que tengo abierto y a la vista nunca enseña contador de "sin leer".
+            if (contactoActivo && document.visibilityState === 'visible') {
+                const act = lista.find(x => x.id === contactoActivo.id);
+                if (act) act.sinLeer = 0;
+            }
             renderizarContactos();
             if (chatPendienteAbrir) abrirChatPorId(chatPendienteAbrir);
             if (miUsuario) cacheGuardar(kContactos(), lista);
@@ -5636,18 +5662,18 @@ def _construir_lista_contactos(mi_id):
     cursor.execute("""
         SELECT m.clave_chat, COUNT(*) as unread
         FROM mensajes m
-        WHERE m.leido = 0
-          AND m.emisor != %s
+        LEFT JOIN grupo_leido gl ON m.es_grupo = 1 AND gl.grupo_id = m.clave_chat AND gl.usuario_id = %s
+        WHERE m.emisor != %s
           AND (
-              (m.es_grupo = 0 AND m.receptor = %s)
+              (m.es_grupo = 0 AND m.receptor = %s AND m.leido = 0)
               OR
               (m.es_grupo = 1 AND EXISTS (
                   SELECT 1 FROM miembros_grupo mg
                   WHERE mg.grupo_id = m.clave_chat AND mg.usuario_id = %s
-              ))
+              ) AND (CASE WHEN gl.hasta IS NULL THEN m.leido = 0 ELSE m.fecha > gl.hasta END))
           )
         GROUP BY m.clave_chat
-    """, (mi_id, mi_id, mi_id))
+    """, (mi_id, mi_id, mi_id, mi_id))
     unread_por_clave = {r['clave_chat']: r['unread'] for r in cursor.fetchall()}
 
     # Fecha del último mensaje de cada chat (para ordenar los chats con mensajes sin leer
@@ -6046,6 +6072,27 @@ def vaciar_grupo_permanentemente(data):
 
 LIMITE_HISTORIAL = 40
 
+def _marcar_grupo_leido(cursor, grupo_id, usuario_id, hasta=None):
+    """Apunta que este usuario ha leído el grupo hasta ese momento (o hasta el último mensaje). True si avanzó."""
+    if hasta is None:
+        cursor.execute("""
+            INSERT INTO grupo_leido (grupo_id, usuario_id, hasta)
+            SELECT %s, %s, MAX(fecha) FROM mensajes
+            WHERE clave_chat = %s AND EXISTS (SELECT 1 FROM miembros_grupo WHERE grupo_id = %s AND usuario_id = %s)
+            HAVING MAX(fecha) IS NOT NULL
+            ON CONFLICT (grupo_id, usuario_id) DO UPDATE SET hasta = EXCLUDED.hasta
+            WHERE grupo_leido.hasta IS NULL OR grupo_leido.hasta < EXCLUDED.hasta
+            RETURNING 1
+        """, (grupo_id, usuario_id, grupo_id, grupo_id, usuario_id))
+    else:
+        cursor.execute("""
+            INSERT INTO grupo_leido (grupo_id, usuario_id, hasta) VALUES (%s, %s, %s)
+            ON CONFLICT (grupo_id, usuario_id) DO UPDATE SET hasta = EXCLUDED.hasta
+            WHERE grupo_leido.hasta IS NULL OR grupo_leido.hasta < EXCLUDED.hasta
+            RETURNING 1
+        """, (grupo_id, usuario_id, hasta))
+    return cursor.fetchone() is not None
+
 @socketio.on('cargar_historial')
 def cargar_historial(data):
     es_grupo = data.get('esGrupo', False)
@@ -6054,8 +6101,12 @@ def cargar_historial(data):
     
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute("UPDATE mensajes SET leido = 1 WHERE clave_chat = %s AND emisor != %s AND leido = 0", (clave_chat, mi_id))
-    hubo_cambios = cursor.rowcount > 0
+    if es_grupo:
+        # En grupos cada persona lleva su propia cuenta de lo leído (no se toca la marca compartida del mensaje).
+        hubo_cambios = _marcar_grupo_leido(cursor, clave_chat, mi_id)
+    else:
+        cursor.execute("UPDATE mensajes SET leido = 1 WHERE clave_chat = %s AND emisor != %s AND leido = 0", (clave_chat, mi_id))
+        hubo_cambios = cursor.rowcount > 0
     conn.commit()
 
     if es_grupo:
@@ -6142,7 +6193,7 @@ def marcar_mensaje_visto(data):
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT emisor, receptor, es_grupo FROM mensajes WHERE id = %s", (mensaje_id,))
+        cursor.execute("SELECT emisor, receptor, es_grupo, fecha FROM mensajes WHERE id = %s", (mensaje_id,))
         info = cursor.fetchone()
         if info and info['es_grupo']:
             # Grupos: se apunta quién lo ha visto, sin tocar el mensaje en sí.
@@ -6158,6 +6209,7 @@ def marcar_mensaje_visto(data):
                 ON CONFLICT DO NOTHING RETURNING mensaje_id
             """, (mensaje_id, lector_id))
             nuevo = cursor.fetchone()
+            avanzo = _marcar_grupo_leido(cursor, info['receptor'], lector_id, info['fecha'])
             vistos = total = 0
             if nuevo:
                 cursor.execute("SELECT COUNT(*) AS n FROM vistos_grupo WHERE mensaje_id = %s", (mensaje_id,))
@@ -6168,6 +6220,9 @@ def marcar_mensaje_visto(data):
             cursor.close()
             if nuevo:
                 socketio.emit('visto_grupo', {'mensaje_id': mensaje_id, 'vistos': vistos, 'total': total}, room=info['emisor'])
+            if avanzo:
+                # El contador del grupo se actualiza al momento en todos mis dispositivos.
+                socketio.emit('contactos_cargados', _construir_lista_contactos(lector_id), room=lector_id)
             return
         cursor.execute("""
             UPDATE mensajes SET visto_en_pantalla = TRUE, leido = 1
@@ -6715,12 +6770,16 @@ def responder_desde_notificacion():
                 return jsonify({'ok': False, 'error': 'ese contacto ya no existe'}), 404
             clave_chat = "_".join(sorted([usuario_id, chat_id]))
         # Contestar cuenta como haber leído lo que te habían escrito en ese chat.
-        cursor.execute("""
-            UPDATE mensajes SET leido = 1, visto_en_pantalla = TRUE
-            WHERE clave_chat = %s AND emisor != %s AND (leido = 0 OR visto_en_pantalla = FALSE)
-            RETURNING id, emisor
-        """, (clave_chat, usuario_id))
-        leidos = cursor.fetchall()
+        if es_grupo:
+            _marcar_grupo_leido(cursor, clave_chat, usuario_id)
+            leidos = []
+        else:
+            cursor.execute("""
+                UPDATE mensajes SET leido = 1, visto_en_pantalla = TRUE
+                WHERE clave_chat = %s AND emisor != %s AND (leido = 0 OR visto_en_pantalla = FALSE)
+                RETURNING id, emisor
+            """, (clave_chat, usuario_id))
+            leidos = cursor.fetchall()
         conn.commit()
         cursor.close()
     finally:
