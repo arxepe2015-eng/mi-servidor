@@ -3304,7 +3304,7 @@ HTML_LAYOUT = """
             const esMio = !!(msgSel && miUsuario && msgSel.emisor === miUsuario.id);
             const esTexto = !!(msgSel && !(msgSel.texto && (msgSel.texto.startsWith('<img') || msgSel.texto.startsWith('📁 <a') || msgSel.texto.startsWith('sticker:'))));
             const ver = (id, v) => { const b = document.getElementById(id); if (b) b.style.display = v ? 'block' : 'none'; };
-            ver('menuBtnGuardarSticker', !!(msgSel && stickerDeTexto(msgSel.texto)));
+            ver('menuBtnGuardarSticker', !!(msgSel && !esMio && stickerDeTexto(msgSel.texto)));
             ver('menuBtnReenviar', !!msgSel);
             ver('menuBtnCopiar', esTexto);
             ver('menuBtnInfo', esMio && !!(contactoActivo && contactoActivo.esGrupo));
