@@ -3993,7 +3993,10 @@ HTML_LAYOUT = """
                 if(prevText.startsWith('sticker:')) prevText = '🏷️ Sticker';
                 else if(prevText.startsWith('<img')) prevText = '📷 Foto adjunta';
                 else if(prevText.startsWith('📁 <a')) prevText = '📁 Archivo adjunto';
-                new Notification("Mensaje de " + (data.nombreEmisor || data.nombreemisor), { body: prevText });
+                const idChatNotif = (data.esGrupo || data.es_grupo) ? data.receptor : data.emisor;
+                const notifLocal = new Notification("Mensaje de " + (data.nombreEmisor || data.nombreemisor), { body: prevText, tag: 'arxechat-' + idChatNotif });
+                // Al tocarla, te lleva a ese contacto o grupo.
+                notifLocal.onclick = () => { try { window.focus(); } catch (e) {} abrirChatPorId(idChatNotif); notifLocal.close(); };
             }
         });
 
@@ -4644,15 +4647,18 @@ self.addEventListener('notificationclick', (event) => {
     const targetUrl = d.url || '/';
     event.waitUntil((async () => {
         const clientList = await clients.matchAll({ type: 'window', includeUncontrolled: true });
-        for (const client of clientList) {
-            if ('focus' in client) {
-                await client.focus();
-                // Con la web ya abierta no se recarga: se le pide que abra ese chat.
-                if (d.chat_id) client.postMessage({ type: 'ABRIR_CHAT', id: d.chat_id });
-                else if ('navigate' in client && new URL(client.url).origin === self.location.origin) await client.navigate(targetUrl);
-                return;
-            }
+        // Se usa la ventana principal de la web (no la ventanita de responder).
+        const principales = clientList.filter((c) => { try { return new URL(c.url).pathname !== '/responder'; } catch (e) { return true; } });
+        for (const client of principales) {
+            let enfocado = false;
+            try { if ('focus' in client) { await client.focus(); enfocado = true; } } catch (e) { enfocado = false; }
+            if (!enfocado) continue;
+            // Con la web ya abierta no se recarga: se le pide que abra ese chat o grupo.
+            if (d.chat_id) client.postMessage({ type: 'ABRIR_CHAT', id: d.chat_id });
+            else if ('navigate' in client && new URL(client.url).origin === self.location.origin) await client.navigate(targetUrl);
+            return;
         }
+        // Sin ventana (o no se pudo enfocar): se abre la web directamente en ese chat (?abrir=ID).
         if (clients.openWindow) await clients.openWindow(targetUrl);
     })());
 });
