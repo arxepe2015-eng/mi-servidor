@@ -1465,6 +1465,7 @@ HTML_LAYOUT = """
             }
             if (contactoActivo) {
                 socket.emit('cargar_historial', { emisor: miUsuario.id, receptor: contactoActivo.id, esGrupo: contactoActivo.esGrupo });
+                if (!contactoActivo.esGrupo) socket.emit('consultar_estado_usuario', { usuario_id: contactoActivo.id });
             }
         });
 
@@ -2028,12 +2029,27 @@ HTML_LAYOUT = """
             window.addEventListener('pagehide', () => {
                 if (miUsuario) socket.emit('usuario_inactivo', { usuario_id: miUsuario.id });
             });
+            // Al volver a mostrarse la página (también desde la memoria rápida de iOS) o recibir el foco: otra vez "en línea".
+            const marcarActivo = () => {
+                if (miUsuario && document.visibilityState === 'visible' && socket.connected) socket.emit('usuario_activo', { usuario_id: miUsuario.id });
+            };
+            window.addEventListener('pageshow', marcarActivo);
+            window.addEventListener('focus', marcarActivo);
+            // Latido: mientras la web está a la vista se repite "estoy en línea". Así, si algún aviso se perdió
+            // (móviles que duermen la conexión, bfcache de Apple...), el estado se corrige solo en segundos.
+            setInterval(() => {
+                if (!miUsuario || document.visibilityState !== 'visible' || !socket.connected) return;
+                socket.emit('usuario_activo', { usuario_id: miUsuario.id });
+                // Y se vuelve a preguntar cómo está la persona del chat abierto, por si yo me perdí su aviso.
+                if (contactoActivo && !contactoActivo.esGrupo) socket.emit('consultar_estado_usuario', { usuario_id: contactoActivo.id });
+            }, 20000);
             document.addEventListener('visibilitychange', () => {
                 if (!miUsuario) return;
                 if (document.hidden) {
                     socket.emit('usuario_inactivo', { usuario_id: miUsuario.id });
                 } else {
                     socket.emit('usuario_activo', { usuario_id: miUsuario.id });
+                    if (contactoActivo && !contactoActivo.esGrupo) socket.emit('consultar_estado_usuario', { usuario_id: contactoActivo.id });
                     // Al volver a la app puede haberse perdido algún aviso (móviles que duermen la conexión):
                     // se resincroniza la lista y el chat abierto, sin recargar la página.
                     socket.emit('obtener_contactos', { id: miUsuario.id });
@@ -3019,6 +3035,11 @@ HTML_LAYOUT = """
             if (m[d.usuario_id]) clearTimeout(m[d.usuario_id].t);
             m[d.usuario_id] = { nombre: d.nombre, t: setTimeout(() => quitarEscribiendo(d.chat_id, d.usuario_id), 4500) };
             if (nuevo) refrescarEscribiendo();
+            // Si está escribiendo, está en línea (aunque el aviso de "en línea" se hubiera perdido).
+            if (!d.esGrupo && contactoActivo && !contactoActivo.esGrupo && contactoActivo.id === d.usuario_id) {
+                const stt = document.getElementById('activeStatus');
+                if (stt) stt.innerText = 'En línea';
+            }
         });
         socket.on('usuario_dejo_escribir', (d) => {
             if (d) quitarEscribiendo(d.chat_id, d.usuario_id);
@@ -5826,6 +5847,18 @@ def _nombre_de_usuario(uid):
     _cache_nombres_usuario[uid] = (nombre, hoy)
     return nombre
 
+def _asegurar_en_linea(uid):
+    """Si alguien está escribiendo es que tiene la web delante: se corrige su estado si el servidor lo daba por ausente."""
+    if not _sid_vivo(request.sid):
+        return
+    sids = usuario_a_sids.get(uid)
+    if sids and request.sid in sids:
+        return
+    estaba_desconectado = not sids
+    usuario_a_sids.setdefault(uid, set()).add(request.sid)
+    if estaba_desconectado:
+        socketio.emit('estado_usuario', {'usuario_id': uid, 'en_linea': True, 'ultima_conexion': None})
+
 @socketio.on('escribiendo')
 def escribiendo(data):
     # "Está escribiendo...": se retransmite solo a la otra persona (o a los miembros del grupo).
@@ -5833,6 +5866,7 @@ def escribiendo(data):
     receptor = data.get('receptor')
     if not uid or not receptor or sid_a_usuario.get(request.sid) != uid:
         return
+    _asegurar_en_linea(uid)
     if data.get('esGrupo'):
         if receptor not in rooms():
             return  # no eres miembro de ese grupo
