@@ -357,6 +357,22 @@ def _init_db_una_vez():
     cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS hash TEXT")
     cursor.execute("UPDATE stickers SET hash = md5(data) WHERE hash IS NULL AND data IS NOT NULL")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_stickers_usuario_hash ON stickers (usuario_id, hash)")
+    cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS datos BYTEA")
+    cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS mime TEXT")
+    # Fotos y archivos adjuntos: se guardan como bytes con su formato original (no como texto base64, que ocupa ~33% más).
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS archivos (
+            id SERIAL PRIMARY KEY,
+            usuario_id TEXT,
+            mime TEXT,
+            nombre TEXT,
+            datos BYTEA NOT NULL,
+            hash TEXT,
+            tamano INTEGER,
+            fecha TIMESTAMP DEFAULT (NOW() AT TIME ZONE 'utc')
+        )
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_archivos_hash ON archivos (hash, nombre)")
     cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS sticker_id INTEGER")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_mensajes_sticker ON mensajes (sticker_id) WHERE sticker_id IS NOT NULL")
     # Hasta qué mensaje ha leído CADA persona en cada grupo (la marca "leido" del mensaje es de todos y no sirve en grupos).
@@ -4318,14 +4334,9 @@ HTML_LAYOUT = """
             for (const f of (it.archivos || [])) {
                 if (f.size > 8 * 1024 * 1024) { rechazados.push((f.name || 'archivo') + ' (más de 8 MB)'); continue; }
                 try {
-                    if ((f.type || '').startsWith('image/')) {
-                        const b64 = await convertAndCompressBase64(f);
-                        contenidos.push(`<img src="${b64}" style="max-width: 100%; border-radius: 8px; margin-top: 5px; display: block;">`);
-                    } else {
-                        const b64 = await leerComoDataUrl(f);
-                        const nombre = escHtmlCompartir(f.name || 'archivo');
-                        contenidos.push(`📁 <a href="${b64}" download="${nombre}" style="color:var(--link-color); text-decoration:underline; font-weight:bold;">${nombre}</a>`);
-                    }
+                    const h = await htmlDeAdjunto(f);
+                    if (h) contenidos.push(h);
+                    else rechazados.push((f.name || 'archivo') + ' (no se pudo subir)');
                 } catch (e) {
                     rechazados.push((f.name || 'archivo') + ' (no se pudo leer)');
                 }
@@ -4357,21 +4368,9 @@ HTML_LAYOUT = """
                 return;
             }
 
-            let mensajeContenido = '';
-
-            if (file.type.startsWith('image/')) {
-                const imgBase64 = await convertAndCompressBase64(file);
-                mensajeContenido = `<img src="${imgBase64}" style="max-width: 100%; border-radius: 8px; margin-top: 5px; display: block;">`;
-                enviarMensajeAdjunto(mensajeContenido);
-            } else {
-                const reader = new FileReader();
-                reader.readAsDataURL(file);
-                reader.onload = () => {
-                    const base64Data = reader.result;
-                    mensajeContenido = `📁 <a href="${base64Data}" download="${file.name}" style="color:var(--link-color); text-decoration:underline; font-weight:bold;">${file.name}</a>`;
-                    enviarMensajeAdjunto(mensajeContenido);
-                };
-            }
+            const mensajeContenido = await htmlDeAdjunto(file);
+            if (mensajeContenido) enviarMensajeAdjunto(mensajeContenido);
+            else alert('No se pudo subir el archivo. Inténtalo de nuevo.');
         }
 
         /* --- STICKERS --- */
@@ -4422,6 +4421,62 @@ HTML_LAYOUT = """
             document.getElementById('stkGrid').classList.toggle('stk-borrando', stkBorrando);
             document.getElementById('stkBtnBorrar').innerText = stkBorrando ? 'Hecho' : 'Borrar…';
             document.getElementById('stkNota').innerText = stkBorrando ? 'Toca un sticker para borrarlo.' : 'Toca uno para enviarlo. Los animados (GIF o WebP animado) se siguen moviendo.';
+        }
+
+        // Sube los bytes originales al servidor y devuelve la dirección firmada (/archivo/ID.FIRMA) o null.
+        function subirBytes(blob, tipo, nombre, mime) {
+            return new Promise(async (resolve) => {
+                try {
+                    const buf = await blob.arrayBuffer();
+                    const t = setTimeout(() => resolve(null), 120000);
+                    socket.emit('subir_archivo', { usuario_id: miUsuario.id, tipo: tipo, nombre: nombre || '', mime: mime || blob.type || '', datos: buf }, (r) => {
+                        clearTimeout(t);
+                        if (r && r.ok) resolve(r.url);
+                        else { if (r && r.error) alert(r.error); resolve(null); }
+                    });
+                } catch (e) { resolve(null); }
+            });
+        }
+        function escAttr(t) {
+            return String(t).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        }
+        // Foto en su formato original. Solo se reduce si es grande (y nunca un GIF, para no perder la animación).
+        async function prepararImagen(file) {
+            const tipo = file.type;
+            if (tipo === 'image/gif' || (/^image\\/(png|jpeg|webp)$/.test(tipo) && file.size <= 1500 * 1024)) return file;
+            return await new Promise((res) => {
+                const url = URL.createObjectURL(file);
+                const im = new Image();
+                im.onload = () => {
+                    const k = Math.min(1, 2000 / Math.max(im.width, im.height));
+                    const c = document.createElement('canvas');
+                    c.width = Math.max(1, Math.round(im.width * k));
+                    c.height = Math.max(1, Math.round(im.height * k));
+                    c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+                    URL.revokeObjectURL(url);
+                    c.toBlob((b) => res(b || file), tipo === 'image/png' ? 'image/png' : 'image/jpeg', 0.85);
+                };
+                im.onerror = () => { URL.revokeObjectURL(url); res(file); };
+                im.src = url;
+            });
+        }
+        async function htmlDeAdjunto(f) {
+            // Devuelve el texto del mensaje para una foto o archivo, o null si no se pudo subir.
+            if ((f.type || '').startsWith('image/') && /^image\\/(png|jpeg|webp|gif)$/.test(f.type)) {
+                const b = await prepararImagen(f);
+                const u = await subirBytes(b, 'img', '', b.type);
+                return u ? `<img src="${u}" style="max-width: 100%; border-radius: 8px; margin-top: 5px; display: block;">` : null;
+            }
+            if ((f.type || '').startsWith('image/')) {
+                // Otros formatos de imagen (HEIC, BMP...): el navegador los convierte a JPEG.
+                const d = await convertAndCompressBase64(f);
+                const b = await (await fetch(d)).blob();
+                const u = await subirBytes(b, 'img', '', 'image/jpeg');
+                return u ? `<img src="${u}" style="max-width: 100%; border-radius: 8px; margin-top: 5px; display: block;">` : null;
+            }
+            const u = await subirBytes(f, 'file', f.name || 'archivo', f.type);
+            const nombre = escAttr(f.name || 'archivo');
+            return u ? `📁 <a href="${u}" download="${nombre}" style="color:var(--link-color); text-decoration:underline; font-weight:bold;">${nombre}</a>` : null;
         }
 
         function enviarSticker(st) {
@@ -5043,7 +5098,7 @@ def _generar_exportacion():
             lista_cols = ', '.join('"' + c + '"' for c in cols)
             ultimo = '(0,0)'
             while True:
-                cursor.execute('SELECT ctid::text AS _ct, ' + lista_cols + ' FROM "' + t + '" WHERE ctid > %s::tid ORDER BY ctid LIMIT 100', (ultimo,))
+                cursor.execute('SELECT ctid::text AS _ct, ' + lista_cols + ' FROM "' + t + '" WHERE ctid > %s::tid ORDER BY ctid LIMIT ' + ('4' if t in ('archivos', 'stickers') else '100'), (ultimo,))
                 filas = cursor.fetchall()
                 if not filas:
                     break
@@ -6518,8 +6573,10 @@ def _registrar_sticker(cursor, uid, data_url, coleccion):
         if coleccion and not r['coleccion']:
             cursor.execute("UPDATE stickers SET coleccion = TRUE WHERE id = %s", (r['id'],))
         return r['id']
-    cursor.execute("INSERT INTO stickers (usuario_id, data, hash, coleccion) VALUES (%s, %s, %s, %s) RETURNING id",
-                   (uid, data_url, h, bool(coleccion)))
+    cab, _, b64 = data_url.partition(',')
+    mime = cab[5:].split(';', 1)[0] or 'image/png'
+    cursor.execute("INSERT INTO stickers (usuario_id, data, datos, mime, hash, coleccion) VALUES (%s, NULL, %s, %s, %s, %s) RETURNING id",
+                   (uid, psycopg2.Binary(base64.b64decode(b64)), mime, h, bool(coleccion)))
     return cursor.fetchone()['id']
 
 def _lista_stickers(cursor, uid):
@@ -6553,18 +6610,229 @@ def servir_sticker(ref):
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT COALESCE(s.data, o.data) AS data FROM stickers s LEFT JOIN stickers o ON o.id = s.origen_id WHERE s.id = %s", (sid,))
+        cursor.execute("SELECT COALESCE(s.datos, o.datos) AS datos, COALESCE(s.mime, o.mime) AS mime, COALESCE(s.data, o.data) AS data FROM stickers s LEFT JOIN stickers o ON o.id = s.origen_id WHERE s.id = %s", (sid,))
         r = cursor.fetchone()
         cursor.close()
     finally:
         conn.close()
-    if not r or not r['data']:
+    if not r or not (r['datos'] or r['data']):
         return ('', 404)
-    cab, _, b64 = r['data'].partition(',')
-    mime = cab[5:].split(';', 1)[0] or 'image/png'
-    resp = Response(base64.b64decode(b64), mimetype=mime)
+    if r['datos']:
+        mime = r['mime'] or 'image/png'
+        cuerpo = bytes(r['datos'])
+    else:  # formato antiguo (texto base64), hasta que la migración lo convierta
+        cab, _, b64 = r['data'].partition(',')
+        mime = cab[5:].split(';', 1)[0] or 'image/png'
+        cuerpo = base64.b64decode(b64)
+    if mime not in MIMES_IMAGEN:
+        mime = 'application/octet-stream'
+    resp = Response(cuerpo, mimetype=mime)
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
     resp.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
     return resp
+
+# ===== Fotos y archivos adjuntos como bytes (formato original) =====
+MIMES_IMAGEN = ('image/png', 'image/jpeg', 'image/webp', 'image/gif')
+MAX_ARCHIVO_BYTES = 8 * 1024 * 1024
+ARCHIVO_URL_RE = re.compile(r'^/archivo/(\d+)\.([0-9a-f]{16})$')
+MIMES_ARCHIVO_OK = ('video/mp4', 'video/webm', 'video/quicktime', 'audio/mpeg', 'audio/mp4', 'audio/ogg', 'audio/wav', 'audio/webm', 'application/pdf', 'application/zip', 'text/plain')
+
+def _firma_archivo(aid):
+    return hmac.new(_secreto_tokens(), ('archivo:%d' % int(aid)).encode('ascii'), hashlib.sha256).hexdigest()[:16]
+
+def _url_archivo(aid):
+    return '/archivo/%d.%s' % (aid, _firma_archivo(aid))
+
+def _mime_de_cabecera(b):
+    if b[:8] == b'\x89PNG\r\n\x1a\n':
+        return 'image/png'
+    if b[:3] == b'\xff\xd8\xff':
+        return 'image/jpeg'
+    if b[:4] == b'GIF8':
+        return 'image/gif'
+    if b[:4] == b'RIFF' and b[8:12] == b'WEBP':
+        return 'image/webp'
+    return None
+
+def _registrar_archivo(cursor, uid, mime, nombre, datos):
+    """Guarda los bytes una sola vez (mismo contenido y nombre = mismo archivo). Devuelve su id."""
+    h = hashlib.md5(datos).hexdigest()
+    nombre = nombre or None
+    cursor.execute("SELECT id FROM archivos WHERE hash = %s AND nombre IS NOT DISTINCT FROM %s AND tamano = %s LIMIT 1", (h, nombre, len(datos)))
+    r = cursor.fetchone()
+    if r:
+        return r['id']
+    cursor.execute("INSERT INTO archivos (usuario_id, mime, nombre, datos, hash, tamano) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                   (uid, mime, nombre, psycopg2.Binary(datos), h, len(datos)))
+    return cursor.fetchone()['id']
+
+@socketio.on('subir_archivo')
+def subir_archivo(data):
+    """El cliente manda los bytes originales; se devuelve la dirección firmada para ponerla en el mensaje."""
+    data = data or {}
+    uid = data.get('usuario_id')
+    if not uid or sid_a_usuario.get(request.sid) != uid:
+        return {'ok': False, 'error': 'No autorizado'}
+    datos = data.get('datos')
+    if not isinstance(datos, (bytes, bytearray)) or not datos:
+        return {'ok': False, 'error': 'Archivo vacío'}
+    datos = bytes(datos)
+    if len(datos) > MAX_ARCHIVO_BYTES:
+        return {'ok': False, 'error': 'El archivo supera el límite de 8 MB.'}
+    nombre = str(data.get('nombre') or '')[:200] or None
+    if data.get('tipo') == 'img':
+        mime = _mime_de_cabecera(datos)
+        if not mime:
+            return {'ok': False, 'error': 'Formato de imagen no válido'}
+        nombre = None
+    else:
+        mime = str(data.get('mime') or '').lower()[:100]
+        if mime not in MIMES_ARCHIVO_OK and mime not in MIMES_IMAGEN:
+            mime = 'application/octet-stream'
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        aid = _registrar_archivo(cursor, uid, mime, nombre, datos)
+        conn.commit()
+        cursor.close()
+    finally:
+        conn.close()
+    return {'ok': True, 'url': _url_archivo(aid)}
+
+@app.route('/archivo/<ref>')
+def servir_archivo(ref):
+    try:
+        aid_s, firma = ref.split('.', 1)
+        aid = int(aid_s)
+    except Exception:
+        return ('', 404)
+    if not hmac.compare_digest(firma[:16], _firma_archivo(aid)):
+        return ('', 404)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT mime, nombre, datos FROM archivos WHERE id = %s", (aid,))
+        r = cursor.fetchone()
+        cursor.close()
+    finally:
+        conn.close()
+    if not r:
+        return ('', 404)
+    mime = r['mime'] or 'application/octet-stream'
+    resp = Response(bytes(r['datos']), mimetype=mime)
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+    if mime not in MIMES_IMAGEN:
+        # Los archivos que no son imagen siempre se descargan (nunca se ejecutan en la página).
+        nom = r['nombre'] or 'archivo'
+        ascii_nom = re.sub(r'[^A-Za-z0-9._-]', '_', nom)[:100] or 'archivo'
+        resp.headers['Content-Disposition'] = "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (ascii_nom, urllib.parse.quote(nom))
+    return resp
+
+IMG_B64_RE = re.compile(r'^<img ([^>]*?)src="data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)"([^>]*)>$', re.S)
+FILE_B64_RE = re.compile(r'^(📁 <a )href="data:([^;,"]*)(?:;[^,"]*)?;base64,([A-Za-z0-9+/=]+)"( download="([^"]*)"[^>]*>.*)$', re.S)
+
+def _convertir_texto_adjunto(cursor, uid, texto):
+    """Pasa un mensaje con la foto/archivo dentro (base64) a uno con solo la dirección. None si no aplica."""
+    m = IMG_B64_RE.match(texto)
+    if m:
+        datos = base64.b64decode(m.group(3))
+        mime = _mime_de_cabecera(datos) or (m.group(2) if m.group(2) in MIMES_IMAGEN else None)
+        if not mime:
+            return None
+        aid = _registrar_archivo(cursor, uid, mime, None, datos)
+        return '<img ' + m.group(1) + 'src="' + _url_archivo(aid) + '"' + m.group(4) + '>'
+    m = FILE_B64_RE.match(texto)
+    if m:
+        datos = base64.b64decode(m.group(3))
+        mime = (m.group(2) or '').lower()
+        if mime not in MIMES_ARCHIVO_OK and mime not in MIMES_IMAGEN:
+            mime = 'application/octet-stream'
+        nombre = html_lib.unescape(m.group(5))[:200] or None
+        aid = _registrar_archivo(cursor, uid, mime, nombre, datos)
+        return m.group(1) + 'href="' + _url_archivo(aid) + '"' + m.group(4)
+    return None
+
+def _migrar_archivos_a_binario():
+    """Una sola vez: fotos y archivos ya enviados (base64 dentro del mensaje) y stickers guardados como texto
+    pasan a guardarse como bytes con su formato original."""
+    try:
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 FROM migraciones WHERE nombre = 'archivos_bytea_v1'")
+        if cursor.fetchone():
+            cursor.close(); conn.close()
+            return
+        cursor.close(); conn.close()
+        # 1) Stickers guardados como texto -> bytes (se hace dentro de la base de datos).
+        fallos = 0
+        while True:
+          conn = get_db()
+          try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE stickers SET datos = decode(split_part(data, ',', 2), 'base64'),
+                       mime = substring(split_part(data, ',', 1) from 6 for position(';' in split_part(data, ',', 1)) - 6),
+                       data = NULL
+                WHERE id IN (SELECT id FROM stickers WHERE data IS NOT NULL AND datos IS NULL ORDER BY id LIMIT 10)
+            """)
+            n = cursor.rowcount
+            conn.commit(); cursor.close(); conn.close()
+            fallos = 0
+            if n == 0:
+                break
+            time.sleep(0.2)
+          except (psycopg2.errors.DeadlockDetected, psycopg2.errors.LockNotAvailable, psycopg2.errors.SerializationFailure):
+            fallos += 1
+            try: conn.close()
+            except Exception: pass
+            if fallos > 8: raise
+            time.sleep(3 * fallos)
+        # 2) Fotos y archivos dentro de los mensajes -> referencia.
+        ultimo = 0
+        total = 0
+        fallos = 0
+        while True:
+          conn = get_db()
+          try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT id, emisor, texto FROM mensajes
+                WHERE id > %s AND (texto LIKE '<img %%src="data:image/%%' OR texto LIKE '📁 <a href="data:%%')
+                ORDER BY id LIMIT 6
+            """, (ultimo,))
+            filas = cursor.fetchall()
+            if not filas:
+                cursor.execute("INSERT INTO migraciones (nombre) VALUES ('archivos_bytea_v1') ON CONFLICT DO NOTHING")
+                conn.commit(); cursor.close(); conn.close()
+                break
+            ult_lote = ultimo
+            for f in filas:
+                ult_lote = f['id']
+                try:
+                    nuevo = _convertir_texto_adjunto(cursor, f['emisor'], f['texto'])
+                except Exception as e:
+                    print('Adjunto no convertido (id %s): %r' % (f['id'], e))
+                    continue
+                if not nuevo:
+                    continue
+                cursor.execute("UPDATE mensajes SET texto = %s WHERE id = %s", (nuevo, f['id']))
+                # Las citas ("respondiendo a...") también llevaban la foto/archivo entero.
+                cursor.execute("UPDATE mensajes SET responde_a_texto = %s WHERE responde_a_id = %s AND (responde_a_texto LIKE '<img%%' OR responde_a_texto LIKE '📁 <a%%')", (nuevo, f['id']))
+            conn.commit(); cursor.close(); conn.close()
+            ultimo = ult_lote
+            total += len(filas)
+            fallos = 0
+            time.sleep(0.2)
+          except (psycopg2.errors.DeadlockDetected, psycopg2.errors.LockNotAvailable, psycopg2.errors.SerializationFailure):
+            fallos += 1
+            try: conn.close()
+            except Exception: pass
+            if fallos > 8: raise
+            time.sleep(3 * fallos)
+        print('Migración de adjuntos a binario terminada:', total, 'mensajes')
+    except Exception as e:
+        print('Migración de adjuntos falló (se reintentará al reiniciar):', repr(e))
 
 @socketio.on('obtener_stickers')
 def obtener_stickers(data):
@@ -6733,8 +7001,12 @@ def _migrar_stickers_a_referencias():
     except Exception as e:
         print('Migración de stickers falló (se reintentará al reiniciar):', repr(e))
 
+def _migraciones_en_orden():
+    _migrar_stickers_a_referencias()
+    _migrar_archivos_a_binario()
+
 if DATABASE_URL:
-    threading.Thread(target=_migrar_stickers_a_referencias, daemon=True).start()
+    threading.Thread(target=_migraciones_en_orden, daemon=True).start()
 
 @socketio.on('mensaje_enviado')
 def manejar_mensaje(data):
