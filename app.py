@@ -26,6 +26,7 @@ socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading', max_h
 
 usuario_a_sids = {}
 sid_a_usuario = {}
+chat_abierto_por_sid = {}   # sid -> id del chat que esa pantalla tiene abierto y a la vista
 contador_eventos_presencia = {'usuario_inactivo': 0, 'usuario_activo': 0, 'conectar_usuario': 0, 'disconnect': 0}
 ultimos_intentos_push = []
 
@@ -1466,6 +1467,7 @@ HTML_LAYOUT = """
             if (contactoActivo) {
                 socket.emit('cargar_historial', { emisor: miUsuario.id, receptor: contactoActivo.id, esGrupo: contactoActivo.esGrupo });
                 if (!contactoActivo.esGrupo) socket.emit('consultar_estado_usuario', { usuario_id: contactoActivo.id });
+                setTimeout(() => informarChatAbierto(true), 800);
             }
         });
 
@@ -1610,7 +1612,7 @@ HTML_LAYOUT = """
                 const lista = await cacheLeer(kContactos());
                 if (Array.isArray(lista) && lista.length && !contactosDelServidor && misContactos.length === 0) {
                     misContactos = lista;
-                    lista.forEach(c => { if (c.foto) cacheFotosUsuario[c.id] = c.foto; });
+                    lista.forEach(c => { c.en_linea = false; if (c.foto) cacheFotosUsuario[c.id] = c.foto; });
                     renderizarContactos();
                     if (compartidoPendiente && document.getElementById('compartirModal').style.display === 'none') mostrarCompartir();
                 }
@@ -1731,6 +1733,9 @@ HTML_LAYOUT = """
         }
 
         socket.on('estado_usuario', (data) => {
+            // La lista de chats enseña quién está en línea sin tener que abrir cada chat.
+            const cc = misContactos.find(x => !x.esGrupo && x.id === data.usuario_id);
+            if (cc && !!cc.en_linea !== !!data.en_linea) { cc.en_linea = !!data.en_linea; renderizarContactos(); }
             if (contactoActivo && !contactoActivo.esGrupo && contactoActivo.id === data.usuario_id) {
                 document.getElementById('activeStatus').innerText = data.en_linea ? 'En línea' : formatearUltimaConexion(data.ultima_conexion);
             }
@@ -1741,6 +1746,22 @@ HTML_LAYOUT = """
 
         function volverAlMenu() {
             document.getElementById('chatArea').classList.remove('active-mobile');
+            informarChatAbierto();
+        }
+
+        // Le dice al servidor qué chat tengo abierto y a la vista, para no mandarme notificaciones de lo que ya estoy viendo.
+        function chatVisibleId() {
+            if (!miUsuario || !contactoActivo || document.visibilityState !== 'visible') return null;
+            const ca = document.getElementById('chatArea');
+            return (ca && ca.getClientRects().length > 0 && getComputedStyle(ca).visibility !== 'hidden') ? contactoActivo.id : null;
+        }
+        let _ultimoChatInformado = undefined;
+        function informarChatAbierto(forzar) {
+            if (!miUsuario || !socket.connected) return;
+            const id = chatVisibleId();
+            if (!forzar && id === _ultimoChatInformado) return;
+            _ultimoChatInformado = id;
+            socket.emit('chat_abierto', { usuario_id: miUsuario.id, chat_id: id });
         }
 
         function urlBase64ToUint8Array(base64String) {
@@ -2033,13 +2054,15 @@ HTML_LAYOUT = """
             const marcarActivo = () => {
                 if (miUsuario && document.visibilityState === 'visible' && socket.connected) socket.emit('usuario_activo', { usuario_id: miUsuario.id });
             };
-            window.addEventListener('pageshow', marcarActivo);
+            window.addEventListener('pageshow', () => { marcarActivo(); informarChatAbierto(true); });
+            window.addEventListener('resize', () => setTimeout(() => informarChatAbierto(), 200));
             window.addEventListener('focus', marcarActivo);
             // Latido: mientras la web está a la vista se repite "estoy en línea". Así, si algún aviso se perdió
             // (móviles que duermen la conexión, bfcache de Apple...), el estado se corrige solo en segundos.
             setInterval(() => {
                 if (!miUsuario || document.visibilityState !== 'visible' || !socket.connected) return;
                 socket.emit('usuario_activo', { usuario_id: miUsuario.id });
+                informarChatAbierto(true);
                 // Y se vuelve a preguntar cómo está la persona del chat abierto, por si yo me perdí su aviso.
                 if (contactoActivo && !contactoActivo.esGrupo) socket.emit('consultar_estado_usuario', { usuario_id: contactoActivo.id });
             }, 20000);
@@ -2047,8 +2070,10 @@ HTML_LAYOUT = """
                 if (!miUsuario) return;
                 if (document.hidden) {
                     socket.emit('usuario_inactivo', { usuario_id: miUsuario.id });
+                    _ultimoChatInformado = null;
                 } else {
                     socket.emit('usuario_activo', { usuario_id: miUsuario.id });
+                    informarChatAbierto(true);
                     if (contactoActivo && !contactoActivo.esGrupo) socket.emit('consultar_estado_usuario', { usuario_id: contactoActivo.id });
                     // Al volver a la app puede haberse perdido algún aviso (móviles que duermen la conexión):
                     // se resincroniza la lista y el chat abierto, sin recargar la página.
@@ -3008,7 +3033,9 @@ HTML_LAYOUT = """
         function escribiendoLista(c) {
             const t = textoEscribiendo(nombresEscribiendo(c.id), c.esGrupo);
             if (t) return '<span style="color: var(--accent); font-weight:600;">' + escHtmlCompartir(t) + '</span>';
-            return c.esGrupo ? 'Grupo' : 'ID: ' + c.id;
+            if (c.esGrupo) return 'Grupo';
+            // Al lado del ID: "En línea" si lo está (si escribe, arriba se sustituye todo por "escribiendo...").
+            return 'ID: ' + escHtmlCompartir(c.id) + (c.en_linea ? ' · <span style="color: var(--accent); font-weight:600;">En línea</span>' : '');
         }
         function refrescarEscribiendo() {
             const st = document.getElementById('activeStatus');
@@ -3263,6 +3290,7 @@ HTML_LAYOUT = """
             contactoActivo = c;
             c.sinLeer = 0;
             renderizarContactos();
+            setTimeout(() => informarChatAbierto(), 60);
 
             document.getElementById('emptyState').style.display = 'none';
             document.getElementById('activeChatContainer').style.display = 'flex';
@@ -4009,7 +4037,8 @@ HTML_LAYOUT = """
                 pedirRefrescoContactos(conocido ? 700 : 0);
             }
 
-            if (data.emisor !== miUsuario.id && !pushSubscriptionActiva && Notification.permission === "granted") {
+            const idChatYaVisto = (data.esGrupo || data.es_grupo) ? data.receptor : data.emisor;
+            if (data.emisor !== miUsuario.id && !pushSubscriptionActiva && Notification.permission === "granted" && chatVisibleId() !== idChatYaVisto) {
                 let prevText = data.texto;
                 if(prevText.startsWith('sticker:')) prevText = '🏷️ Sticker';
                 else if(prevText.startsWith('<img')) prevText = '📷 Foto adjunta';
@@ -5218,6 +5247,7 @@ def usuario_inactivo(data):
     contador_eventos_presencia['usuario_inactivo'] += 1
     usuario_id = data['usuario_id']
     sid_a_usuario[request.sid] = usuario_id
+    chat_abierto_por_sid.pop(request.sid, None)
     usuario_a_sids.get(usuario_id, set()).discard(request.sid)
     if not usuario_a_sids.get(usuario_id):
         usuario_a_sids.pop(usuario_id, None)
@@ -5239,6 +5269,7 @@ def usuario_activo(data):
 @socketio.on('disconnect')
 def desconectar():
     contador_eventos_presencia['disconnect'] += 1
+    chat_abierto_por_sid.pop(request.sid, None)
     usuario_id = sid_a_usuario.pop(request.sid, None)
     print(f'disconnect recibido, sid={request.sid}, usuario_id={usuario_id}', flush=True)
     if usuario_id is None:
@@ -5676,6 +5707,24 @@ def _tiene_insignia(uid):
         conn.close()
     return bool(fila and fila['i'])
 
+def _chat_abierto_en_algun_dispositivo(uid, chat_id):
+    """True si alguno de los dispositivos activos de esa persona tiene ese chat abierto y a la vista."""
+    for sid in list(usuario_a_sids.get(uid, ())):
+        if chat_abierto_por_sid.get(sid) == chat_id:
+            return True
+    return False
+
+@socketio.on('chat_abierto')
+def chat_abierto(data):
+    uid = (data or {}).get('usuario_id')
+    chat_id = (data or {}).get('chat_id')
+    if not uid or sid_a_usuario.get(request.sid) != uid:
+        return
+    if chat_id and isinstance(chat_id, str):
+        chat_abierto_por_sid[request.sid] = chat_id
+    else:
+        chat_abierto_por_sid.pop(request.sid, None)
+
 def _construir_lista_contactos(mi_id):
     lista = []
     ids_agregados = set()
@@ -5791,6 +5840,7 @@ def _construir_lista_contactos(mi_id):
     for it in lista:
         if it.get('esGrupo'):
             continue
+        it['en_linea'] = bool(usuario_a_sids.get(it['id']))
         it['nombre_real'] = it.get('nombre')
         a = alias_map.get(it['id'])
         modo = a['modo'] if a else 'defecto'
@@ -6428,6 +6478,10 @@ def _procesar_mensaje_nuevo(data):
         # Cada destinatario recibe su propio botón "Responder" con un permiso que solo vale
         # para contestar en ESTE chat y durante 24 horas.
         id_chat_destino = data['receptor'] if es_grupo else data['emisor']
+        # Como en WhatsApp: si ya tiene ese chat abierto en pantalla (en cualquiera de sus dispositivos),
+        # lo está viendo: no hace falta notificación en ninguno.
+        if _chat_abierto_en_algun_dispositivo(recipient_id, id_chat_destino):
+            continue
         payload_dest = dict(push_payload)
         payload_dest['url'] = '/?abrir=' + str(id_chat_destino)
         payload_dest['chat_id'] = id_chat_destino
