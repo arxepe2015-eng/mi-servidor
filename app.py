@@ -373,6 +373,8 @@ def _init_db_una_vez():
         )
     ''')
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_archivos_hash ON archivos (hash, nombre)")
+    cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS archivo_id INTEGER")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_mensajes_archivo ON mensajes (archivo_id) WHERE archivo_id IS NOT NULL")
     cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS sticker_id INTEGER")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_mensajes_sticker ON mensajes (sticker_id) WHERE sticker_id IS NOT NULL")
     # Hasta qué mensaje ha leído CADA persona en cada grupo (la marca "leido" del mensaje es de todos y no sirve en grupos).
@@ -5716,7 +5718,7 @@ def eliminar_grupo(data):
         emit('grupo_eliminado_resultado', {'exito': False, 'mensaje': 'Solo el creador del grupo puede eliminarlo.'})
         return
 
-    cursor.execute("DELETE FROM mensajes WHERE clave_chat = %s", (grupo_id,))
+    _borrar_mensajes(cursor, "clave_chat = %s", (grupo_id,))
     cursor.execute("DELETE FROM miembros_grupo WHERE grupo_id = %s", (grupo_id,))
     cursor.execute("DELETE FROM grupos WHERE id = %s", (grupo_id,))
     conn.commit()
@@ -6096,7 +6098,7 @@ def vaciar_conversacion(data):
     quienes_vaciaron = {r['usuario_id'] for r in cursor.fetchall()}
     ambos_ids = set(clave_chat.split("_"))
     if ambos_ids.issubset(quienes_vaciaron):
-        cursor.execute("DELETE FROM mensajes WHERE clave_chat = %s", (clave_chat,))
+        _borrar_mensajes(cursor, "clave_chat = %s", (clave_chat,))
         cursor.execute("DELETE FROM chat_vaciado WHERE clave_chat = %s", (clave_chat,))
 
     conn.commit()
@@ -6170,7 +6172,7 @@ def eliminar_mensaje(data):
             emit('eliminar_mensaje_resultado', {'exito': False, 'mensaje': 'Solo puedes eliminar tus propios mensajes.'})
             return
 
-        cursor.execute("DELETE FROM mensajes WHERE id = %s AND emisor = %s", (mensaje_id, usuario_id))
+        _borrar_mensajes(cursor, "id = %s AND emisor = %s", (mensaje_id, usuario_id))
         conn.commit()
 
         aviso = {'mensaje_id': msg['id'], 'clave_chat': msg['clave_chat']}
@@ -6204,8 +6206,7 @@ def vaciar_grupo_permanentemente(data):
             emit('grupo_vaciado_resultado', {'exito': False, 'mensaje': 'Solo el creador del grupo puede vaciar la conversación.'})
             return
 
-        cursor.execute("DELETE FROM mensajes WHERE clave_chat = %s", (grupo_id,))
-        eliminados = cursor.rowcount
+        eliminados = _borrar_mensajes(cursor, "clave_chat = %s", (grupo_id,))
         conn.commit()
 
         aviso = {'grupo_id': grupo_id, 'eliminados': eliminados}
@@ -6450,6 +6451,9 @@ def _procesar_mensaje_nuevo(data):
     saved = cursor.fetchone()
     if sticker_id:
         cursor.execute("UPDATE mensajes SET sticker_id = %s WHERE id = %s", (sticker_id, saved['id']))
+    _ma = re.search(r'/archivo/(\d+)\.([0-9a-f]{16})', data['texto'] or '') if isinstance(data.get('texto'), str) and (data['texto'].startswith('<img') or data['texto'].startswith('📁 <a')) else None
+    if _ma and hmac.compare_digest(_ma.group(2), _firma_archivo(int(_ma.group(1)))):
+        cursor.execute("UPDATE mensajes SET archivo_id = %s WHERE id = %s", (int(_ma.group(1)), saved['id']))
     conn.commit()
     cursor.close()
     conn.close()
@@ -6632,6 +6636,21 @@ def servir_sticker(ref):
     return resp
 
 # ===== Fotos y archivos adjuntos como bytes (formato original) =====
+def _borrar_mensajes(cursor, condicion, params):
+    """Borra mensajes y, de sus fotos/archivos, los que ya no usa ningún otro mensaje. Devuelve cuántos mensajes se borraron."""
+    cursor.execute("SELECT DISTINCT archivo_id FROM mensajes WHERE archivo_id IS NOT NULL AND " + condicion, params)
+    ids = [r['archivo_id'] for r in cursor.fetchall()]
+    cursor.execute("DELETE FROM mensajes WHERE " + condicion, params)
+    n = cursor.rowcount
+    if ids:
+        cursor.execute("DELETE FROM archivos a WHERE a.id = ANY(%s) AND NOT EXISTS (SELECT 1 FROM mensajes m WHERE m.archivo_id = a.id)", (ids,))
+    return n
+
+def _limpiar_archivos_sin_mensaje(cursor):
+    """Archivos subidos que nunca llegaron a un mensaje (envío cancelado) tras un día, y que ningún mensaje usa."""
+    cursor.execute("DELETE FROM archivos a WHERE a.fecha < (NOW() AT TIME ZONE 'utc') - INTERVAL '1 day' AND NOT EXISTS (SELECT 1 FROM mensajes m WHERE m.archivo_id = a.id)")
+    return cursor.rowcount
+
 MIMES_IMAGEN = ('image/png', 'image/jpeg', 'image/webp', 'image/gif')
 MAX_ARCHIVO_BYTES = 8 * 1024 * 1024
 ARCHIVO_URL_RE = re.compile(r'^/archivo/(\d+)\.([0-9a-f]{16})$')
@@ -6816,7 +6835,8 @@ def _migrar_archivos_a_binario():
                     continue
                 if not nuevo:
                     continue
-                cursor.execute("UPDATE mensajes SET texto = %s WHERE id = %s", (nuevo, f['id']))
+                _aid = int(re.search(r'/archivo/(\d+)\.', nuevo).group(1))
+                cursor.execute("UPDATE mensajes SET texto = %s, archivo_id = %s WHERE id = %s", (nuevo, _aid, f['id']))
                 # Las citas ("respondiendo a...") también llevaban la foto/archivo entero.
                 cursor.execute("UPDATE mensajes SET responde_a_texto = %s WHERE responde_a_id = %s AND (responde_a_texto LIKE '<img%%' OR responde_a_texto LIKE '📁 <a%%')", (nuevo, f['id']))
             conn.commit(); cursor.close(); conn.close()
@@ -7004,6 +7024,17 @@ def _migrar_stickers_a_referencias():
 def _migraciones_en_orden():
     _migrar_stickers_a_referencias()
     _migrar_archivos_a_binario()
+    try:
+        conn = get_db()
+        cursor = conn.cursor()
+        # Mensajes con foto/archivo ya en formato nuevo que aún no tienen su marca (por si acaso).
+        cursor.execute("""UPDATE mensajes SET archivo_id = substring(texto from '/archivo/([0-9]+)\\.')::int
+                          WHERE archivo_id IS NULL AND (texto LIKE '<img %%src="/archivo/%%' OR texto LIKE '📁 <a href="/archivo/%%')""")
+        n = _limpiar_archivos_sin_mensaje(cursor)
+        conn.commit(); cursor.close(); conn.close()
+        if n: print('Archivos sin mensaje borrados:', n)
+    except Exception as e:
+        print('Limpieza de archivos falló:', repr(e))
 
 if DATABASE_URL:
     threading.Thread(target=_migraciones_en_orden, daemon=True).start()
