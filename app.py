@@ -4158,6 +4158,32 @@ HTML_LAYOUT = """
                 if (!estado) {
                     // Entrada por enlace (por ejemplo, desde un Atajo de iPhone/iPad): /?texto=...&titulo=...&url=...
                     const t = p.get('texto'), ti = p.get('titulo'), u = p.get('url');
+                    const adj = p.get('adjuntos');
+                    if (adj && /^[0-9]+\\.[0-9a-f]{16}(,[0-9]+\\.[0-9a-f]{16})*$/.test(adj)) {
+                        // Archivos que un Atajo de iPhone dejó en el servidor: se bajan y se tratan como "compartidos".
+                        history.replaceState(null, '', '/');
+                        const archivos = [];
+                        for (const ref of adj.split(',').slice(0, 10)) {
+                            try {
+                                const r = await fetch('/archivo/' + ref);
+                                if (!r.ok) continue;
+                                const b = await r.blob();
+                                let nombre = 'imagen';
+                                const cd = r.headers.get('Content-Disposition') || '';
+                                const mn = /filename\\*=UTF-8''([^;]+)/i.exec(cd);
+                                if (mn) { try { nombre = decodeURIComponent(mn[1]); } catch (e2) {} }
+                                else if (b.type) nombre = 'imagen.' + (b.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
+                                archivos.push(new File([b], nombre, { type: b.type }));
+                            } catch (e3) {}
+                        }
+                        if (archivos.length) {
+                            compartidoPendiente = { titulo: '', texto: '', url: '', archivos: archivos, ts: Date.now() };
+                            if (miUsuario && misContactos.length > 0) mostrarCompartir();
+                        } else {
+                            alert('No se han podido recibir los archivos del Atajo.');
+                        }
+                        return;
+                    }
                     if (t || ti || u) {
                         history.replaceState(null, '', '/');
                         compartidoPendiente = { titulo: (ti || '').slice(0, 500), texto: (t || '').slice(0, 20000), url: (u || '').slice(0, 4000), archivos: [], ts: Date.now() };
@@ -6717,6 +6743,48 @@ def subir_archivo(data):
     finally:
         conn.close()
     return {'ok': True, 'url': _url_archivo(aid)}
+
+@app.route('/compartir-atajo', methods=['POST'])
+def compartir_atajo():
+    """Para un Atajo de iPhone: recibe archivos desde la hoja de compartir y devuelve la dirección a abrir
+    (/?adjuntos=ID.FIRMA,...). Los archivos quedan guardados; si no se llegan a enviar, se borran al día siguiente."""
+    clave = (request.form.get('clave') or '').strip()
+    clave_pass = request.form.get('pass') or ''
+    if not clave or not clave_pass:
+        return Response('Faltan "clave" y "pass".', status=400, mimetype='text/plain')
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, pass FROM usuarios WHERE nombre_clave = %s", (clave,))
+        u = cursor.fetchone()
+        if not u or not hmac.compare_digest(str(u['pass'] or ''), clave_pass):
+            time.sleep(1.5)
+            cursor.close()
+            return Response('Nombre clave o contraseña incorrectos.', status=401, mimetype='text/plain')
+        refs = []
+        for _campo, f in request.files.items(multi=True):
+            if len(refs) >= 10:
+                break
+            datos = f.read(MAX_ARCHIVO_BYTES + 1)
+            if not datos or len(datos) > MAX_ARCHIVO_BYTES:
+                continue
+            mime = _mime_de_cabecera(datos)
+            nombre = None
+            if not mime:
+                mime = (f.mimetype or '').lower()
+                if mime not in MIMES_ARCHIVO_OK:
+                    mime = 'application/octet-stream'
+                nombre = (f.filename or 'archivo')[:200]
+            aid = _registrar_archivo(cursor, u['id'], mime, nombre, datos)
+            refs.append('%d.%s' % (aid, _firma_archivo(aid)))
+        conn.commit()
+        cursor.close()
+    finally:
+        conn.close()
+    if not refs:
+        return Response('No se recibió ningún archivo válido (máx. 8 MB cada uno).', status=400, mimetype='text/plain')
+    esquema = request.headers.get('X-Forwarded-Proto', request.scheme)
+    return Response('%s://%s/?adjuntos=%s' % (esquema, request.host, ','.join(refs)), mimetype='text/plain')
 
 @app.route('/archivo/<ref>')
 def servir_archivo(ref):
