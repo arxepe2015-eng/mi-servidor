@@ -4497,8 +4497,8 @@ HTML_LAYOUT = """
             }
             if ((f.type || '').startsWith('image/')) {
                 // Otros formatos de imagen (HEIC, BMP...): el navegador los convierte a JPEG.
-                const d = await convertAndCompressBase64(f);
-                const b = await (await fetch(d)).blob();
+                const b = await prepararImagen(f);
+                if (b.type !== 'image/jpeg') { alert('No se pudo convertir la imagen "' + (f.name || '') + '".'); return null; }
                 const u = await subirBytes(b, 'img', '', 'image/jpeg');
                 return u ? `<img src="${u}" style="max-width: 100%; border-radius: 8px; margin-top: 5px; display: block;">` : null;
             }
@@ -6680,7 +6680,7 @@ def _limpiar_archivos_sin_mensaje(cursor):
 MIMES_IMAGEN = ('image/png', 'image/jpeg', 'image/webp', 'image/gif')
 MAX_ARCHIVO_BYTES = 8 * 1024 * 1024
 ARCHIVO_URL_RE = re.compile(r'^/archivo/(\d+)\.([0-9a-f]{16})$')
-MIMES_ARCHIVO_OK = ('video/mp4', 'video/webm', 'video/quicktime', 'audio/mpeg', 'audio/mp4', 'audio/ogg', 'audio/wav', 'audio/webm', 'application/pdf', 'application/zip', 'text/plain')
+MIMES_ARCHIVO_OK = ('image/heic', 'image/heif', 'video/mp4', 'video/webm', 'video/quicktime', 'audio/mpeg', 'audio/mp4', 'audio/ogg', 'audio/wav', 'audio/webm', 'application/pdf', 'application/zip', 'text/plain')
 
 def _firma_archivo(aid):
     return hmac.new(_secreto_tokens(), ('archivo:%d' % int(aid)).encode('ascii'), hashlib.sha256).hexdigest()[:16]
@@ -6762,14 +6762,19 @@ def compartir_atajo():
             cursor.close()
             return Response('Nombre clave o contraseña incorrectos.', status=401, mimetype='text/plain')
         refs = []
+        recibido = []
         for _campo, f in request.files.items(multi=True):
             if len(refs) >= 10:
                 break
             datos = f.read(MAX_ARCHIVO_BYTES + 1)
+            recibido.append('%s=%s (%d bytes, %s)' % (_campo, f.filename or '-', len(datos), f.mimetype or '-'))
             if not datos or len(datos) > MAX_ARCHIVO_BYTES:
                 continue
             mime = _mime_de_cabecera(datos)
             nombre = None
+            if not mime and datos[4:8] == b'ftyp' and datos[8:12] in (b'heic', b'heix', b'heim', b'heis', b'hevc', b'hevx', b'mif1', b'msf1'):
+                mime = 'image/heic'  # foto del iPhone: el navegador la convierte a JPEG al enviarla
+                nombre = (f.filename or 'foto.heic')[:200]
             if not mime:
                 mime = (f.mimetype or '').lower()
                 if mime not in MIMES_ARCHIVO_OK:
@@ -6782,7 +6787,8 @@ def compartir_atajo():
     finally:
         conn.close()
     if not refs:
-        return Response('No se recibió ningún archivo válido (máx. 8 MB cada uno).', status=400, mimetype='text/plain')
+        campos = ', '.join(k for k in request.form.keys() if k != 'pass')
+        return Response('No se recibió ningún archivo válido (máx. 8 MB cada uno). Archivos recibidos: %s. Campos de texto: %s.' % ('; '.join(recibido) or 'ninguno', campos or 'ninguno'), status=400, mimetype='text/plain')
     esquema = request.headers.get('X-Forwarded-Proto', request.scheme)
     return Response('%s://%s/?adjuntos=%s' % (esquema, request.host, ','.join(refs)), mimetype='text/plain')
 
