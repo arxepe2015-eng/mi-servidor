@@ -72,8 +72,35 @@ def quitar_emojis(texto):
 INSIGNIAS_KEY = os.environ.get('insignias-key', os.environ.get('INSIGNIAS_KEY', '')).strip()
 
 DB_POOL = None
+DB_POOL_MAX = 20
+_pool_lock = threading.Lock()
+
+def _crear_pool():
+    # Opciones: keepalives (Neon corta las conexiones inactivas), tiempo máximo para conectar y para que una
+    # conexión olvidada dentro de una transacción no deje bloqueado al resto (idle_in_transaction_session_timeout).
+    return ThreadedConnectionPool(1, DB_POOL_MAX, DATABASE_URL, cursor_factory=RealDictCursor,
+                                  options='-c timezone=UTC -c idle_in_transaction_session_timeout=120000',
+                                  connect_timeout=10, keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
+
 if DATABASE_URL:
-    DB_POOL = ThreadedConnectionPool(1, 20, DATABASE_URL, cursor_factory=RealDictCursor, options='-c timezone=UTC')
+    DB_POOL = _crear_pool()
+
+def _reiniciar_pool(motivo):
+    """Descarta todas las conexiones y crea el pool de nuevo (lo que arreglaba el 'Manual deploy')."""
+    global DB_POOL
+    with _pool_lock:
+        viejo = DB_POOL
+        try:
+            DB_POOL = _crear_pool()
+        except Exception as e:
+            print('No se pudo recrear el pool de la base de datos:', repr(e))
+            return False
+        print('Pool de la base de datos reiniciado. Motivo:', motivo)
+    try:
+        viejo.closeall()
+    except Exception:
+        pass
+    return True
 
 class PooledConnection:
     def __init__(self, pool, conn):
@@ -90,17 +117,45 @@ class PooledConnection:
             self._conn.rollback()
         except Exception:
             pass
-        self._pool.putconn(self._conn)
+        try:
+            self._pool.putconn(self._conn, close=bool(self._conn.closed))
+        except Exception:
+            pass
+    def __del__(self):
+        # Si alguna ruta se olvida de cerrar la conexión, se devuelve al pool al desaparecer el objeto
+        # (así una fuga no va agotando las 20 conexiones hasta dejar la web sin base de datos).
+        try:
+            self.close()
+        except Exception:
+            pass
 
 def get_db():
     if not DB_POOL:
         raise RuntimeError('DATABASE_URL no está configurada.')
-    conn = DB_POOL.getconn()
-    try:
-        return PooledConnection(DB_POOL, conn)
-    except Exception:
-        DB_POOL.putconn(conn, close=True)
-        raise
+    ultimo_error = None
+    for intento in range(4):
+        pool = DB_POOL
+        try:
+            conn = pool.getconn()
+        except psycopg2.pool.PoolError as e:
+            # Pool agotado: se espera un poco por si alguien lo libera y, si sigue igual, se reinicia.
+            ultimo_error = e
+            time.sleep(0.5)
+            if intento == 2:
+                _reiniciar_pool('pool agotado (%s)' % (e,))
+            continue
+        if conn.closed:
+            try:
+                pool.putconn(conn, close=True)
+            except Exception:
+                pass
+            continue
+        try:
+            return PooledConnection(pool, conn)
+        except Exception:
+            pool.putconn(conn, close=True)
+            raise
+    raise ultimo_error or RuntimeError('No se pudo obtener una conexión a la base de datos.')
 
 CLAVE_RE = re.compile(r'^[A-Za-z0-9._-]{3,24}$')
 
@@ -4978,6 +5033,24 @@ def push_public_key():
 
 @app.route('/healthz')
 def healthz():
+    # Sin tocar la base de datos (para no despertar Neon a todas horas), pero sí vigila que el pool no esté agotado.
+    if DB_POOL:
+        usadas = len(getattr(DB_POOL, '_used', {}))
+        if usadas >= DB_POOL_MAX - 1:
+            time.sleep(2)
+            if len(getattr(DB_POOL, '_used', {})) >= DB_POOL_MAX - 1:
+                _reiniciar_pool('healthz: %d conexiones en uso' % usadas)
+                return jsonify({'ok': False, 'reiniciado': True}), 503
+    if request.args.get('db') and DB_POOL:
+        try:
+            conn = get_db()
+            try:
+                cur = conn.cursor(); cur.execute('SELECT 1'); cur.close()
+            finally:
+                conn.close()
+        except Exception as e:
+            _reiniciar_pool('healthz?db=1 falló: %r' % (e,))
+            return jsonify({'ok': False, 'error': repr(e)}), 503
     return jsonify({'ok': True})
 
 @app.route('/debug/estado')
@@ -5118,6 +5191,7 @@ def _generar_exportacion():
         cursor = conn.cursor()
         # Una sola "foto" consistente de la base de datos durante toda la descarga.
         cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        cursor.execute("SET LOCAL idle_in_transaction_session_timeout = 0")  # la descarga puede ir lenta
         tablas = _tablas_publicas(cursor)
         yield linea({'arxechat_export': 1, 'fecha': datetime.datetime.utcnow().isoformat(), 'tablas': tablas})
         for t in tablas:
@@ -5160,6 +5234,7 @@ def admin_api_importar():
     conn = get_db()
     try:
         cursor = conn.cursor()
+        cursor.execute("SET LOCAL idle_in_transaction_session_timeout = 0")  # la subida puede ir lenta
         existentes = _tablas_publicas(cursor)
         if not existentes:
             conn.rollback()
