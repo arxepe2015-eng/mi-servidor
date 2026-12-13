@@ -371,6 +371,10 @@ def _init_db_una_vez():
     cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS responde_a_nombre TEXT")
     cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS responde_a_emisor_id TEXT")
     cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS reenviado_de TEXT")
+    cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS reenviado_de_id TEXT")
+    cursor.execute("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS permitir_reenviar BOOLEAN DEFAULT TRUE")
+    cursor.execute("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS permitir_guardar_stickers BOOLEAN DEFAULT TRUE")
+    cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS orden INTEGER")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_contactos_mi_id ON contactos (mi_id, contacto_id)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_miembros_grupo_usuario ON miembros_grupo (usuario_id, grupo_id)")
 
@@ -1004,8 +1008,12 @@ HTML_LAYOUT = """
         .stk-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 8px; max-height: 46vh; overflow-y: auto; padding: 4px; margin-bottom: 10px; }
         .stk-item { position: relative; aspect-ratio: 1; border-radius: 12px; background: var(--bg-input); display: flex; align-items: center; justify-content: center; cursor: pointer; overflow: hidden; }
         .stk-item img { max-width: 92%; max-height: 92%; object-fit: contain; pointer-events: none; }
-        .stk-item .stk-x { position: absolute; top: 2px; right: 2px; width: 24px; height: 24px; border-radius: 50%; background: #ea4335; color: #fff; display: none; align-items: center; justify-content: center; font-weight: bold; font-size: 0.9rem; }
-        .stk-borrando .stk-x { display: flex; }
+        .stk-item .stk-circ { position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; box-sizing: border-box; border-radius: 50%; border: 2px solid #fff; background: rgba(0,0,0,0.35); color: #fff; display: none; align-items: center; justify-content: center; font-weight: bold; font-size: 0.8rem; line-height: 1; }
+        .stk-editando .stk-circ { display: flex; }
+        .stk-editando .stk-item { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+        .stk-item.stk-sel { outline: 2px solid var(--accent); outline-offset: -2px; }
+        .stk-item.stk-sel .stk-circ { background: var(--accent); border-color: var(--accent); }
+        .stk-item.stk-arrastrando { transform: scale(1.12); box-shadow: 0 6px 18px rgba(0,0,0,0.45); z-index: 2; opacity: 0.92; }
         .stk-vacio { grid-column: 1 / -1; text-align: center; color: var(--text-sub); padding: 18px 0; font-size: 0.9rem; }
         .stk-botones { display: flex; gap: 6px; flex-wrap: wrap; }
         .stk-botones .btn-action { flex: 1; min-width: 90px; margin: 0; }
@@ -1160,7 +1168,8 @@ HTML_LAYOUT = """
             <input type="file" id="stkArchivo" accept="image/png,image/webp,image/gif,image/jpeg" multiple style="display:none" onchange="alElegirStickers(this)">
             <div class="stk-botones">
                 <button type="button" class="btn-action" onclick="document.getElementById('stkArchivo').click()">Añadir sticker</button>
-                <button type="button" class="btn-action" id="stkBtnBorrar" onclick="alternarBorrarStickers()">Borrar…</button>
+                <button type="button" class="btn-action" id="stkBtnEditar" onclick="alternarEdicionStickers()">Editar</button>
+                <button type="button" class="btn-action btn-danger" id="stkBtnBorrarSel" style="display:none;" onclick="borrarStickersSeleccionados()">Borrar</button>
                 <button type="button" class="btn-action" onclick="cerrarStickers()">Cerrar</button>
             </div>
         </div>
@@ -1234,6 +1243,7 @@ HTML_LAYOUT = """
                 <nav class="aj-nav" id="ajNav">
                     <button type="button" class="activo" data-sec="general" onclick="ajustesSeccion('general')">General</button>
                     <button type="button" data-sec="chat" onclick="ajustesSeccion('chat')">Chat</button>
+                    <button type="button" data-sec="privacidad" onclick="ajustesSeccion('privacidad')">Privacidad</button>
                     <button type="button" data-sec="aspecto" onclick="ajustesSeccion('aspecto')">Aspecto</button>
                     <button type="button" data-sec="guardado" onclick="ajustesSeccion('guardado')">Guardado de imágenes</button>
                 </nav>
@@ -1275,6 +1285,24 @@ HTML_LAYOUT = """
                         <hr class="aj-sep">
                         <button type="button" class="btn-action btn-danger" onclick="cerrarSesion()">Cerrar Sesión</button>
                         <button type="button" class="btn-action btn-danger" onclick="eliminarCuenta()">Eliminar Cuenta</button>
+                    </section>
+
+                    <section class="aj-panel" id="ajPanel-privacidad">
+                        <h3 class="aj-titulo">Privacidad</h3>
+                        <label class="aj-interruptor">
+                            <span>
+                                <b>Permitir que la gente se guarde tus stickers</b>
+                                <span class="aj-sub" style="display:block;">Si lo desactivas, a los demás no les aparece "Guardar sticker" al mantener pulsado uno tuyo.</span>
+                            </span>
+                            <input type="checkbox" id="chkPermitirStickers" checked onchange="cambiarPermisos()">
+                        </label>
+                        <label class="aj-interruptor">
+                            <span>
+                                <b>Permitir que reenvíen tus mensajes</b>
+                                <span class="aj-sub" style="display:block;">Si lo desactivas, no pueden reenviar tus mensajes, fotos, archivos ni stickers. Si está activado, quien lo vea sabrá que viene de ti ("Reenviado de ...").</span>
+                            </span>
+                            <input type="checkbox" id="chkPermitirReenviar" checked onchange="cambiarPermisos()">
+                        </label>
                     </section>
 
                     <section class="aj-panel" id="ajPanel-chat">
@@ -2454,8 +2482,28 @@ HTML_LAYOUT = """
             input.style.display = (select.value === 'custom') ? 'block' : 'none';
         }
 
+        function pintarPermisosPropios(r, st) {
+            document.getElementById('chkPermitirReenviar').checked = (r !== false);
+            document.getElementById('chkPermitirStickers').checked = (st !== false);
+        }
+        function cambiarPermisos() {
+            if (!miUsuario) return;
+            const r = document.getElementById('chkPermitirReenviar').checked;
+            const st = document.getElementById('chkPermitirStickers').checked;
+            socket.emit('establecer_permisos', { usuario_id: miUsuario.id, reenviar: r, stickers: st }, (res) => {
+                if (!res || !res.ok) alert('No se pudo guardar este ajuste. Inténtalo de nuevo.');
+            });
+            miUsuario.permitir_reenviar = r;
+            miUsuario.permitir_guardar_stickers = st;
+            if (permisosCache[miUsuario.id]) delete permisosCache[miUsuario.id];
+        }
         function abrirAjustes() {
             ajustesSeccion('general');
+            pintarPermisosPropios(miUsuario && miUsuario.permitir_reenviar, miUsuario && miUsuario.permitir_guardar_stickers);
+            if (miUsuario) socket.emit('permisos_usuarios', { ids: [miUsuario.id] }, (res) => {
+                const p = res && res.permisos && res.permisos[miUsuario.id];
+                if (p) { miUsuario.permitir_reenviar = p.r; miUsuario.permitir_guardar_stickers = p.s; pintarPermisosPropios(p.r, p.s); }
+            });
             refrescarOpcionesGuardado();
             fotoEliminada = false; fondoEliminado = false;
             ultimaEdicion = { foto: null, fondo: null };
@@ -3443,6 +3491,31 @@ HTML_LAYOUT = """
             mensajeSeleccionadoParaEliminar = null;
         }
 
+        // Lo que permiten las demás personas (reenviar sus mensajes / guardar sus stickers), con caché de 1 minuto.
+        const permisosCache = {};
+        function permisoDe(id, que) {
+            if (!id || (miUsuario && id === miUsuario.id)) return true;
+            const p = permisosCache[id];
+            return !!(p && p[que] !== false);   // si aún no se sabe, no se ofrece
+        }
+        function pedirPermisos(ids, cb) {
+            const ahora = Date.now();
+            const faltan = ids.filter(i => i && (!permisosCache[i] || ahora - permisosCache[i].t > 60000));
+            if (!faltan.length) { cb(); return; }
+            socket.emit('permisos_usuarios', { ids: faltan }, (res) => {
+                const m = (res && res.permisos) || {};
+                faltan.forEach(i => { if (m[i]) permisosCache[i] = { r: m[i].r, s: m[i].s, t: Date.now() }; });
+                cb();
+            });
+        }
+        function permisosBotonesMensaje(msg) {
+            const esMio = !!(miUsuario && msg.emisor === miUsuario.id);
+            const rid = msg.reenviado_de_id || msg.reenviadoDeId || null;
+            const puedeReenviar = permisoDe(msg.emisor, 'r') && permisoDe(rid, 'r');
+            const puedeGuardar = !esMio && !!stickerDeTexto(msg.texto) && permisoDe(msg.emisor, 's') && permisoDe(rid, 's');
+            return { puedeReenviar, puedeGuardar };
+        }
+
         function mostrarMenuMensaje(messageId, x, y) {
             if (!messageId) return;
             mensajeSeleccionadoParaEliminar = String(messageId);
@@ -3452,8 +3525,17 @@ HTML_LAYOUT = """
             const esMio = !!(msgSel && miUsuario && msgSel.emisor === miUsuario.id);
             const esTexto = !!(msgSel && !(msgSel.texto && (msgSel.texto.startsWith('<img') || msgSel.texto.startsWith('📁 <a') || msgSel.texto.startsWith('sticker:'))));
             const ver = (id, v) => { const b = document.getElementById(id); if (b) b.style.display = v ? 'block' : 'none'; };
-            ver('menuBtnGuardarSticker', !!(msgSel && !esMio && stickerDeTexto(msgSel.texto)));
-            ver('menuBtnReenviar', !!msgSel);
+            const aplicarPermisos = () => {
+                if (!msgSel) return;
+                const pb = permisosBotonesMensaje(msgSel);
+                ver('menuBtnGuardarSticker', pb.puedeGuardar);
+                ver('menuBtnReenviar', pb.puedeReenviar);
+            };
+            aplicarPermisos();
+            if (msgSel) {
+                const idsP = [msgSel.emisor, msgSel.reenviado_de_id || msgSel.reenviadoDeId].filter(i => i && !(miUsuario && i === miUsuario.id));
+                pedirPermisos(idsP, () => { if (mensajeSeleccionadoParaEliminar === String(messageId)) aplicarPermisos(); });
+            }
             ver('menuBtnCopiar', esTexto);
             ver('menuBtnInfo', esMio && !!(contactoActivo && contactoActivo.esGrupo));
             ver('menuBtnEditar', esMio);
@@ -3482,7 +3564,8 @@ HTML_LAYOUT = """
             if (!msg) return;
             const origen = msg.reenviado_de ?? msg.reenviadoDe;
             const nombreOriginal = origen || ((miUsuario && msg.emisor !== miUsuario.id) ? (msg.nombreemisor || msg.nombreEmisor || 'Usuario') : null);
-            compartidoPendiente = { titulo: '', texto: '', url: '', archivos: [], _raw: msg.texto || '', _reenviadoDe: nombreOriginal };
+            const idOriginal = nombreOriginal ? (msg.reenviado_de_id || msg.reenviadoDeId || msg.emisor) : null;
+            compartidoPendiente = { titulo: '', texto: '', url: '', archivos: [], _raw: msg.texto || '', _reenviadoDe: nombreOriginal, _reenviadoDeId: idOriginal };
             mostrarCompartir();
         }
 
@@ -4387,7 +4470,7 @@ HTML_LAYOUT = """
             });
         }
 
-        function enviarContenidoA(c, texto, reenviadoDe) {
+        function enviarContenidoA(c, texto, reenviadoDe, reenviadoDeId) {
             const tempId = 'local_' + Date.now() + '_' + Math.random().toString(36).slice(2);
             const msg = {
                 emisor: miUsuario.id,
@@ -4398,7 +4481,7 @@ HTML_LAYOUT = """
                 nombreGrupo: c.esGrupo ? c.nombre : undefined,
                 tempId: tempId
             };
-            if (reenviadoDe) msg.reenviadoDe = reenviadoDe;
+            if (reenviadoDe) { msg.reenviadoDe = reenviadoDe; if (reenviadoDeId) msg.reenviadoDeId = reenviadoDeId; }
             if (contactoActivo && contactoActivo.id === c.id) renderizarMensaje(msg, tempId);
             emitirMensaje(msg);
         }
@@ -4427,7 +4510,7 @@ HTML_LAYOUT = """
             const destinos = misContactos.filter((c) => compartirSeleccion.has(c.id));
             if (contenidos.length > 0) {
                 for (const c of destinos) {
-                    for (const texto of contenidos) enviarContenidoA(c, texto, it._reenviadoDe || null);
+                    for (const texto of contenidos) enviarContenidoA(c, texto, it._reenviadoDe || null, it._reenviadoDeId || null);
                 }
             }
             btn.disabled = false;
@@ -4458,19 +4541,46 @@ HTML_LAYOUT = """
 
         /* --- STICKERS --- */
         let misStickers = [];
-        let stkBorrando = false;
+        let stkEditando = false;
+        let stkSeleccion = new Set();
+        let stkOrdenLocal = [];      // ids en el orden que se ve mientras se edita (se guarda al pulsar "Listo")
+        let stkArrastrado = false;
         const STK_MAX_CHARS = 850000;
+        const STK_NOTA_NORMAL = 'Toca uno para enviarlo. Los animados (GIF o WebP animado) se siguen moviendo.';
 
         function abrirStickers() {
             if (!contactoActivo) return;
-            stkBorrando = false;
-            document.getElementById('stkGrid').classList.remove('stk-borrando');
-            document.getElementById('stkBtnBorrar').innerText = 'Borrar…';
+            stkEditando = false;
+            stkSeleccion.clear();
+            stkActualizarBotones();
             pintarStickers();
             document.getElementById('stickersModal').style.display = 'flex';
             if (miUsuario) socket.emit('obtener_stickers', { usuario_id: miUsuario.id });
         }
-        function cerrarStickers() { document.getElementById('stickersModal').style.display = 'none'; }
+        // Cerrar sin pulsar "Listo" no guarda un cambio de orden.
+        function cerrarStickers() {
+            document.getElementById('stickersModal').style.display = 'none';
+            stkEditando = false;
+            stkSeleccion.clear();
+            stkActualizarBotones();
+        }
+
+        function stkListaVisible() {
+            if (!stkEditando) return misStickers;
+            const porId = new Map(misStickers.map(s => [s.id, s]));
+            const res = [];
+            stkOrdenLocal.forEach(id => { if (porId.has(id)) { res.push(porId.get(id)); porId.delete(id); } });
+            return Array.from(porId.values()).concat(res);   // los recién llegados, primero
+        }
+
+        function stkActualizarBotones() {
+            document.getElementById('stkBtnEditar').innerText = stkEditando ? 'Listo' : 'Editar';
+            const b = document.getElementById('stkBtnBorrarSel');
+            b.style.display = (stkEditando && stkSeleccion.size) ? '' : 'none';
+            b.innerText = 'Borrar (' + stkSeleccion.size + ')';
+            document.getElementById('stkGrid').classList.toggle('stk-editando', stkEditando);
+            document.getElementById('stkNota').innerText = stkEditando ? 'Toca los stickers para seleccionarlos. Mantén pulsado uno y arrástralo para cambiarlo de sitio.' : STK_NOTA_NORMAL;
+        }
 
         function pintarStickers() {
             const g = document.getElementById('stkGrid');
@@ -4482,29 +4592,116 @@ HTML_LAYOUT = """
                 g.appendChild(v);
                 return;
             }
-            misStickers.forEach(st => {
+            stkListaVisible().forEach(st => {
                 const it = document.createElement('div');
-                it.className = 'stk-item';
+                it.className = 'stk-item' + (stkSeleccion.has(st.id) ? ' stk-sel' : '');
+                it.dataset.id = String(st.id);
                 const im = document.createElement('img');
                 im.src = '/sticker/' + st.id + '.' + st.sig;
-                const x = document.createElement('div');
-                x.className = 'stk-x';
-                x.textContent = '×';
-                it.appendChild(im); it.appendChild(x);
-                it.onclick = () => {
-                    if (stkBorrando) socket.emit('borrar_sticker', { usuario_id: miUsuario.id, id: st.id });
-                    else enviarSticker(st);
-                };
+                im.draggable = false;
+                const c = document.createElement('div');
+                c.className = 'stk-circ';
+                c.textContent = stkSeleccion.has(st.id) ? '✓' : '';
+                it.appendChild(im); it.appendChild(c);
+                it.addEventListener('contextmenu', (e) => { if (stkEditando) e.preventDefault(); });
+                it.addEventListener('pointerdown', (e) => stkPointerDown(e, it));
+                it.addEventListener('click', () => {
+                    if (stkArrastrado) return;
+                    if (stkEditando) {
+                        if (stkSeleccion.has(st.id)) stkSeleccion.delete(st.id); else stkSeleccion.add(st.id);
+                        it.classList.toggle('stk-sel', stkSeleccion.has(st.id));
+                        c.textContent = stkSeleccion.has(st.id) ? '✓' : '';
+                        stkActualizarBotones();
+                    } else enviarSticker(st);
+                });
                 g.appendChild(it);
             });
         }
 
-        function alternarBorrarStickers() {
-            stkBorrando = !stkBorrando;
-            document.getElementById('stkGrid').classList.toggle('stk-borrando', stkBorrando);
-            document.getElementById('stkBtnBorrar').innerText = stkBorrando ? 'Hecho' : 'Borrar…';
-            document.getElementById('stkNota').innerText = stkBorrando ? 'Toca un sticker para borrarlo.' : 'Toca uno para enviarlo. Los animados (GIF o WebP animado) se siguen moviendo.';
+        // "Editar" abre el modo de edición; "Listo" lo cierra y guarda el orden (no borra nada por sí solo).
+        function alternarEdicionStickers() {
+            if (!stkEditando) {
+                stkEditando = true;
+                stkSeleccion.clear();
+                stkOrdenLocal = misStickers.map(s => s.id);
+            } else {
+                const orden = stkListaVisible().map(s => s.id);
+                const igual = orden.length === misStickers.length && orden.every((id, i) => id === misStickers[i].id);
+                if (!igual) {
+                    const porId = new Map(misStickers.map(s => [s.id, s]));
+                    misStickers = orden.map(id => porId.get(id)).filter(Boolean);
+                    if (miUsuario) socket.emit('ordenar_stickers', { usuario_id: miUsuario.id, ids: orden });
+                }
+                stkEditando = false;
+                stkSeleccion.clear();
+            }
+            stkActualizarBotones();
+            pintarStickers();
         }
+
+        function borrarStickersSeleccionados() {
+            if (!stkEditando || !stkSeleccion.size || !miUsuario) return;
+            const ids = Array.from(stkSeleccion);
+            socket.emit('borrar_stickers', { usuario_id: miUsuario.id, ids: ids });
+            misStickers = misStickers.filter(s => !stkSeleccion.has(s.id));
+            stkOrdenLocal = stkOrdenLocal.filter(id => !stkSeleccion.has(id));
+            stkSeleccion.clear();
+            stkActualizarBotones();
+            pintarStickers();
+        }
+
+        // Arrastrar para reordenar: mantener pulsado ~0,3 s y mover. Se mueven los otros stickers, no el que se arrastra.
+        let stkDrag = null;
+        function stkPointerDown(e, it) {
+            if (!stkEditando || (e.pointerType === 'mouse' && e.button !== 0)) return;
+            stkDrag = { item: it, x0: e.clientX, y0: e.clientY, activo: false, timer: null };
+            stkDrag.timer = setTimeout(() => {
+                if (!stkDrag) return;
+                stkDrag.activo = true;
+                it.classList.add('stk-arrastrando');
+                if (navigator.vibrate) { try { navigator.vibrate(15); } catch (er) {} }
+            }, 300);
+        }
+        document.addEventListener('pointermove', (e) => {
+            if (!stkDrag) return;
+            if (!stkDrag.activo) {
+                if (Math.hypot(e.clientX - stkDrag.x0, e.clientY - stkDrag.y0) > 10) { clearTimeout(stkDrag.timer); stkDrag = null; }
+                return;
+            }
+            const g = document.getElementById('stkGrid');
+            const el = document.elementFromPoint(e.clientX, e.clientY);
+            const sobre = el && el.closest ? el.closest('.stk-item') : null;
+            if (sobre && sobre !== stkDrag.item && g.contains(sobre)) {
+                // El sticker arrastrado ocupa el sitio del que tiene debajo; se mueven los demás (no el arrastrado).
+                const item = stkDrag.item;
+                const items = Array.from(g.children);
+                const ia = items.indexOf(item), ib = items.indexOf(sobre);
+                if (ia < ib) {
+                    items.slice(ia + 1, ib + 1).forEach(n => g.insertBefore(n, item));
+                } else {
+                    const ref = item.nextElementSibling;
+                    items.slice(ib, ia).forEach(n => g.insertBefore(n, ref));
+                }
+            }
+            const r = g.getBoundingClientRect();
+            if (e.clientY < r.top + 30) g.scrollTop -= 10;
+            else if (e.clientY > r.bottom - 30) g.scrollTop += 10;
+        });
+        function stkSoltar() {
+            if (!stkDrag) return;
+            clearTimeout(stkDrag.timer);
+            if (stkDrag.activo) {
+                stkDrag.item.classList.remove('stk-arrastrando');
+                stkOrdenLocal = Array.from(document.getElementById('stkGrid').children).filter(n => n.dataset && n.dataset.id).map(n => Number(n.dataset.id));
+                stkArrastrado = true;
+                setTimeout(() => { stkArrastrado = false; }, 80);
+            }
+            stkDrag = null;
+        }
+        document.addEventListener('pointerup', stkSoltar);
+        document.addEventListener('pointercancel', stkSoltar);
+        // Mientras se arrastra, la pantalla no debe desplazarse.
+        document.getElementById('stkGrid').addEventListener('touchmove', (e) => { if (stkDrag && stkDrag.activo && e.cancelable) e.preventDefault(); }, { passive: false });
 
         // Sube los bytes originales al servidor y devuelve la dirección firmada (/archivo/ID.FIRMA) o null.
         function subirBytes(blob, tipo, nombre, mime) {
@@ -4618,14 +4815,21 @@ HTML_LAYOUT = """
             cerrarMenuMensaje();
             const msg = cacheMensajes[id];
             if (!msg || !stickerDeTexto(msg.texto)) return;
-            if (STICKER_REF_RE.test(msg.texto)) socket.emit('guardar_sticker_de_mensaje', { usuario_id: miUsuario.id, texto: msg.texto });
+            if (STICKER_REF_RE.test(msg.texto)) socket.emit('guardar_sticker_de_mensaje', { usuario_id: miUsuario.id, texto: msg.texto, mensaje_id: /^\\d+$/.test(String(id)) ? Number(id) : null });
             else socket.emit('agregar_sticker', { usuario_id: miUsuario.id, data: stickerDeTexto(msg.texto) });
         }
 
         socket.on('stickers_cargados', (res) => {
             misStickers = (res && res.stickers) || [];
+            if (stkEditando) {
+                const vivos = new Set(misStickers.map(x => x.id));
+                stkSeleccion = new Set(Array.from(stkSeleccion).filter(id => vivos.has(id)));
+                stkOrdenLocal = stkListaVisible().map(x => x.id);
+                stkActualizarBotones();
+            }
             if (document.getElementById('stickersModal').style.display !== 'none') pintarStickers();
         });
+        socket.on('reenvio_no_permitido', () => { alert('Esa persona no permite que se reenvíen sus mensajes.'); });
         socket.on('sticker_error', (res) => { alert((res && res.mensaje) || 'No se pudo guardar el sticker.'); });
 
         function enviarMensajeAdjunto(texto) {
@@ -6358,13 +6562,13 @@ def cargar_historial(data):
 
     if es_grupo:
         cursor.execute("""
-            SELECT id, emisor, receptor, texto, nombreEmisor, fecha, leido, visto_en_pantalla, responde_a_id, responde_a_texto, responde_a_nombre, responde_a_emisor_id, reenviado_de, (SELECT COUNT(*) FROM vistos_grupo v WHERE v.mensaje_id = mensajes.id) AS vistos_n, (SELECT COUNT(*) FROM miembros_grupo g WHERE g.grupo_id = mensajes.receptor AND g.usuario_id != mensajes.emisor) AS total_n, EXISTS(SELECT 1 FROM vistos_grupo v2 WHERE v2.mensaje_id = mensajes.id AND v2.usuario_id = %s) AS visto_por_mi
+            SELECT id, emisor, receptor, texto, nombreEmisor, fecha, leido, visto_en_pantalla, responde_a_id, responde_a_texto, responde_a_nombre, responde_a_emisor_id, reenviado_de, reenviado_de_id, (SELECT COUNT(*) FROM vistos_grupo v WHERE v.mensaje_id = mensajes.id) AS vistos_n, (SELECT COUNT(*) FROM miembros_grupo g WHERE g.grupo_id = mensajes.receptor AND g.usuario_id != mensajes.emisor) AS total_n, EXISTS(SELECT 1 FROM vistos_grupo v2 WHERE v2.mensaje_id = mensajes.id AND v2.usuario_id = %s) AS visto_por_mi
             FROM mensajes WHERE clave_chat = %s ORDER BY fecha DESC LIMIT %s
         """, (mi_id, clave_chat, LIMITE_HISTORIAL))
     else:
         # Si yo vacié esta conversación, no debo ver los mensajes anteriores a ese momento.
         cursor.execute("""
-            SELECT m.id, m.emisor, m.receptor, m.texto, m.nombreEmisor, m.fecha, m.leido, m.visto_en_pantalla, m.responde_a_id, m.responde_a_texto, m.responde_a_nombre, m.responde_a_emisor_id, m.reenviado_de
+            SELECT m.id, m.emisor, m.receptor, m.texto, m.nombreEmisor, m.fecha, m.leido, m.visto_en_pantalla, m.responde_a_id, m.responde_a_texto, m.responde_a_nombre, m.responde_a_emisor_id, m.reenviado_de, m.reenviado_de_id
             FROM mensajes m
             WHERE m.clave_chat = %s
               AND m.fecha > COALESCE(
@@ -6403,12 +6607,12 @@ def cargar_mas_historial(data):
     cursor = conn.cursor()
     if es_grupo:
         cursor.execute("""
-            SELECT id, emisor, receptor, texto, nombreEmisor, fecha, leido, visto_en_pantalla, responde_a_id, responde_a_texto, responde_a_nombre, responde_a_emisor_id, reenviado_de, (SELECT COUNT(*) FROM vistos_grupo v WHERE v.mensaje_id = mensajes.id) AS vistos_n, (SELECT COUNT(*) FROM miembros_grupo g WHERE g.grupo_id = mensajes.receptor AND g.usuario_id != mensajes.emisor) AS total_n, EXISTS(SELECT 1 FROM vistos_grupo v2 WHERE v2.mensaje_id = mensajes.id AND v2.usuario_id = %s) AS visto_por_mi
+            SELECT id, emisor, receptor, texto, nombreEmisor, fecha, leido, visto_en_pantalla, responde_a_id, responde_a_texto, responde_a_nombre, responde_a_emisor_id, reenviado_de, reenviado_de_id, (SELECT COUNT(*) FROM vistos_grupo v WHERE v.mensaje_id = mensajes.id) AS vistos_n, (SELECT COUNT(*) FROM miembros_grupo g WHERE g.grupo_id = mensajes.receptor AND g.usuario_id != mensajes.emisor) AS total_n, EXISTS(SELECT 1 FROM vistos_grupo v2 WHERE v2.mensaje_id = mensajes.id AND v2.usuario_id = %s) AS visto_por_mi
             FROM mensajes WHERE clave_chat = %s AND fecha < %s ORDER BY fecha DESC LIMIT %s
         """, (mi_id, clave_chat, antes_de, LIMITE_HISTORIAL))
     else:
         cursor.execute("""
-            SELECT m.id, m.emisor, m.receptor, m.texto, m.nombreEmisor, m.fecha, m.leido, m.visto_en_pantalla, m.responde_a_id, m.responde_a_texto, m.responde_a_nombre, m.responde_a_emisor_id, m.reenviado_de
+            SELECT m.id, m.emisor, m.receptor, m.texto, m.nombreEmisor, m.fecha, m.leido, m.visto_en_pantalla, m.responde_a_id, m.responde_a_texto, m.responde_a_nombre, m.responde_a_emisor_id, m.reenviado_de, m.reenviado_de_id
             FROM mensajes m
             WHERE m.clave_chat = %s AND m.fecha < %s
               AND m.fecha > COALESCE(
@@ -6540,15 +6744,30 @@ def _procesar_mensaje_nuevo(data):
         sticker_id = int(_t[8:].split('.', 1)[0])
     reenviado_de = data.get('reenviadoDe')
     reenviado_de = str(reenviado_de).strip()[:60] if isinstance(reenviado_de, str) and reenviado_de.strip() else None
+    reenviado_de_id = data.get('reenviadoDeId')
+    reenviado_de_id = str(reenviado_de_id).strip()[:40] if reenviado_de and isinstance(reenviado_de_id, str) and reenviado_de_id.strip() else None
+    if reenviado_de_id and reenviado_de_id != data['emisor']:
+        # Si la persona original no permite que reenvíen sus mensajes, no se reenvía.
+        _cp = get_db()
+        try:
+            _kp = _cp.cursor()
+            _kp.execute("SELECT 1 FROM usuarios WHERE id = %s AND permitir_reenviar IS FALSE", (reenviado_de_id,))
+            _bloq = _kp.fetchone()
+            _kp.close()
+        finally:
+            _cp.close()
+        if _bloq:
+            socketio.emit('reenvio_no_permitido', {'tempId': data.get('tempId')}, room=request.sid)
+            return
 
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("""
-        INSERT INTO mensajes (clave_chat, emisor, receptor, texto, nombreEmisor, es_grupo, leido, responde_a_id, responde_a_texto, responde_a_nombre, responde_a_emisor_id, reenviado_de)
-        VALUES (%s, %s, %s, %s, %s, %s, 0, %s, %s, %s, %s, %s)
+        INSERT INTO mensajes (clave_chat, emisor, receptor, texto, nombreEmisor, es_grupo, leido, responde_a_id, responde_a_texto, responde_a_nombre, responde_a_emisor_id, reenviado_de, reenviado_de_id)
+        VALUES (%s, %s, %s, %s, %s, %s, 0, %s, %s, %s, %s, %s, %s)
         RETURNING id, fecha
     """, (clave_chat, data['emisor'], data['receptor'], data['texto'], data['nombreEmisor'], es_grupo,
-          data.get('respondeAId'), data.get('respondeATexto'), data.get('respondeANombre'), data.get('respondeAEmisorId'), reenviado_de))
+          data.get('respondeAId'), data.get('respondeATexto'), data.get('respondeANombre'), data.get('respondeAEmisorId'), reenviado_de, reenviado_de_id))
     saved = cursor.fetchone()
     if sticker_id:
         cursor.execute("UPDATE mensajes SET sticker_id = %s WHERE id = %s", (sticker_id, saved['id']))
@@ -6574,6 +6793,7 @@ def _procesar_mensaje_nuevo(data):
         'responde_a_nombre': data.get('respondeANombre'),
         'responde_a_emisor_id': data.get('respondeAEmisorId'),
         'reenviado_de': reenviado_de,
+        'reenviado_de_id': reenviado_de_id,
     }
 
     if es_grupo:
@@ -6685,7 +6905,8 @@ def _registrar_sticker(cursor, uid, data_url, coleccion):
     return cursor.fetchone()['id']
 
 def _lista_stickers(cursor, uid):
-    cursor.execute("SELECT id FROM stickers WHERE usuario_id = %s AND coleccion = TRUE ORDER BY id DESC", (uid,))
+    # Los que no tienen orden guardado (los nuevos) van primero, el más reciente arriba; después, el orden elegido.
+    cursor.execute("SELECT id FROM stickers WHERE usuario_id = %s AND coleccion = TRUE ORDER BY (orden IS NOT NULL), orden, id DESC", (uid,))
     return [{'id': r['id'], 'sig': _firma_sticker(r['id'])} for r in cursor.fetchall()]
 
 def _normalizar_texto_sticker(cursor, uid, texto):
@@ -7003,6 +7224,46 @@ def _migrar_archivos_a_binario():
     except Exception as e:
         print('Migración de adjuntos falló (se reintentará al reiniciar):', repr(e))
 
+@socketio.on('permisos_usuarios')
+def permisos_usuarios(data):
+    """Qué permiten otras personas (reenviar sus mensajes / guardar sus stickers). Lo usa el menú de un mensaje."""
+    if not sid_a_usuario.get(request.sid):
+        return {'permisos': {}}
+    ids = (data or {}).get('ids')
+    if not isinstance(ids, list):
+        return {'permisos': {}}
+    ids = [str(i)[:40] for i in ids[:50] if i]
+    if not ids:
+        return {'permisos': {}}
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, COALESCE(permitir_reenviar, TRUE) AS r, COALESCE(permitir_guardar_stickers, TRUE) AS s FROM usuarios WHERE id = ANY(%s)", (ids,))
+        res = {r['id']: {'r': bool(r['r']), 's': bool(r['s'])} for r in cursor.fetchall()}
+        cursor.close()
+    finally:
+        conn.close()
+    return {'permisos': res}
+
+@socketio.on('establecer_permisos')
+def establecer_permisos(data):
+    data = data or {}
+    uid = data.get('usuario_id')
+    if not uid or sid_a_usuario.get(request.sid) != uid:
+        return {'ok': False}
+    r, st = data.get('reenviar'), data.get('stickers')
+    if not isinstance(r, bool) or not isinstance(st, bool):
+        return {'ok': False}
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE usuarios SET permitir_reenviar = %s, permitir_guardar_stickers = %s WHERE id = %s", (r, st, uid))
+        conn.commit()
+        cursor.close()
+    finally:
+        conn.close()
+    return {'ok': True}
+
 @socketio.on('obtener_stickers')
 def obtener_stickers(data):
     uid = (data or {}).get('usuario_id')
@@ -7049,6 +7310,53 @@ def agregar_sticker(data):
         socketio.emit('stickers_cargados', {'stickers': lista}, room=uid)
     return {'id': sid, 'sig': _firma_sticker(sid)}
 
+@socketio.on('ordenar_stickers')
+def ordenar_stickers(data):
+    uid = (data or {}).get('usuario_id')
+    ids = (data or {}).get('ids')
+    if not uid or sid_a_usuario.get(request.sid) != uid or not isinstance(ids, list) or len(ids) > 2000:
+        return
+    if not all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
+        return
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE stickers s SET orden = v.o
+            FROM (SELECT t.x AS id, t.n - 1 AS o FROM unnest(%s::int[]) WITH ORDINALITY AS t(x, n)) v
+            WHERE s.id = v.id AND s.usuario_id = %s AND s.coleccion = TRUE
+        """, (ids, uid))
+        conn.commit()
+        cursor.close()
+    finally:
+        conn.close()
+
+@socketio.on('borrar_stickers')
+def borrar_stickers(data):
+    uid = (data or {}).get('usuario_id')
+    ids = (data or {}).get('ids')
+    if not uid or sid_a_usuario.get(request.sid) != uid or not isinstance(ids, list) or len(ids) > 2000:
+        return
+    ids = [i for i in ids if isinstance(i, int) and not isinstance(i, bool)]
+    if not ids:
+        return
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        for sid_s in ids:
+            cursor.execute("UPDATE stickers SET coleccion = FALSE WHERE id = %s AND usuario_id = %s", (sid_s, uid))
+            cursor.execute("""
+                DELETE FROM stickers WHERE id = %s AND usuario_id = %s
+                  AND NOT EXISTS (SELECT 1 FROM mensajes WHERE sticker_id = %s)
+                  AND NOT EXISTS (SELECT 1 FROM stickers o WHERE o.origen_id = %s)
+            """, (sid_s, uid, sid_s, sid_s))
+        conn.commit()
+        lista = _lista_stickers(cursor, uid)
+        cursor.close()
+    finally:
+        conn.close()
+    socketio.emit('stickers_cargados', {'stickers': lista}, room=uid)
+
 @socketio.on('guardar_sticker_de_mensaje')
 def guardar_sticker_de_mensaje(data):
     # Guarda en MIS stickers uno recibido, sin copiar la imagen: solo apunta al original.
@@ -7066,6 +7374,24 @@ def guardar_sticker_de_mensaje(data):
         if not raiz:
             cursor.close()
             return
+        # Quién no permite que le guarden los stickers: el autor original del sticker y quien lo mandó/reenvió.
+        prohibidos = []
+        cursor.execute("SELECT usuario_id FROM stickers WHERE id = %s", (raiz,))
+        _dueno = cursor.fetchone()
+        if _dueno and _dueno['usuario_id'] != uid:
+            prohibidos.append(_dueno['usuario_id'])
+        _mid = (data or {}).get('mensaje_id')
+        if isinstance(_mid, int) and not isinstance(_mid, bool):
+            cursor.execute("SELECT emisor, reenviado_de_id, texto FROM mensajes WHERE id = %s", (_mid,))
+            _m = cursor.fetchone()
+            if _m and _m['texto'] == (data or {}).get('texto'):
+                prohibidos += [x for x in (_m['emisor'], _m['reenviado_de_id']) if x and x != uid]
+        if prohibidos:
+            cursor.execute("SELECT 1 FROM usuarios WHERE id = ANY(%s) AND permitir_guardar_stickers IS FALSE LIMIT 1", (prohibidos,))
+            if cursor.fetchone():
+                emit('sticker_error', {'mensaje': 'Esta persona no permite que se guarden sus stickers.'})
+                cursor.close()
+                return
         cursor.execute("SELECT hash FROM stickers WHERE id = %s", (raiz,))
         h = cursor.fetchone()['hash']
         cursor.execute("SELECT id FROM stickers WHERE usuario_id = %s AND hash = %s LIMIT 1", (uid, h))
