@@ -4546,6 +4546,7 @@ HTML_LAYOUT = """
 
         /* --- STICKERS --- */
         let misStickers = [];
+        let stkEstado = 'cargando';   // 'cargando' | 'ok' | 'error'
         let stkEditando = false;
         let stkSeleccion = new Set();
         let stkOrdenLocal = [];      // ids en el orden que se ve mientras se edita (se guarda al pulsar "Listo")
@@ -4560,7 +4561,26 @@ HTML_LAYOUT = """
             stkActualizarBotones();
             pintarStickers();
             document.getElementById('stickersModal').style.display = 'flex';
-            if (miUsuario) socket.emit('obtener_stickers', { usuario_id: miUsuario.id });
+            cargarStickers(0);
+        }
+        // Pide la lista al servidor; si no contesta (por ejemplo justo tras reconectar) reintenta y, si no hay forma, lo dice.
+        function cargarStickers(intento) {
+            if (!miUsuario) return;
+            if (!misStickers.length) { stkEstado = 'cargando'; pintarStickers(); }
+            let respondido = false;
+            const fallo = () => {
+                if (respondido) return;
+                respondido = true;
+                if (intento < 3) setTimeout(() => cargarStickers(intento + 1), 1500);
+                else { stkEstado = 'error'; if (!misStickers.length) pintarStickers(); }
+            };
+            const t = setTimeout(fallo, 6000);
+            socket.emit('obtener_stickers', { usuario_id: miUsuario.id }, (res) => {
+                if (respondido) return;
+                clearTimeout(t);
+                if (res && res.stickers) { respondido = true; aplicarStickers(res.stickers); }
+                else fallo();
+            });
         }
         // Cerrar sin pulsar "Listo" no guarda un cambio de orden.
         function cerrarStickers() {
@@ -4593,7 +4613,12 @@ HTML_LAYOUT = """
             if (!misStickers.length) {
                 const v = document.createElement('div');
                 v.className = 'stk-vacio';
-                v.textContent = 'Aún no tienes stickers. Pulsa "Añadir sticker".';
+                if (stkEstado === 'cargando') v.textContent = 'Cargando stickers…';
+                else if (stkEstado === 'error') {
+                    v.textContent = 'No se han podido cargar los stickers. Toca aquí para reintentar.';
+                    v.style.cursor = 'pointer';
+                    v.onclick = () => cargarStickers(0);
+                } else v.textContent = 'Aún no tienes stickers. Pulsa "Añadir sticker".';
                 g.appendChild(v);
                 return;
             }
@@ -4849,8 +4874,10 @@ HTML_LAYOUT = """
             else socket.emit('agregar_sticker', { usuario_id: miUsuario.id, data: stickerDeTexto(msg.texto) });
         }
 
-        socket.on('stickers_cargados', (res) => {
-            misStickers = (res && res.stickers) || [];
+        socket.on('stickers_cargados', (res) => aplicarStickers((res && res.stickers) || []));
+        function aplicarStickers(lista) {
+            stkEstado = 'ok';
+            misStickers = lista;
             if (stkEditando) {
                 const vivos = new Set(misStickers.map(x => x.id));
                 stkSeleccion = new Set(Array.from(stkSeleccion).filter(id => vivos.has(id)));
@@ -4858,7 +4885,7 @@ HTML_LAYOUT = """
                 stkActualizarBotones();
             }
             if (document.getElementById('stickersModal').style.display !== 'none') pintarStickers();
-        });
+        }
         socket.on('reenvio_no_permitido', () => { alert('Esa persona no permite que se reenvíen sus mensajes.'); });
         socket.on('sticker_error', (res) => { alert((res && res.mensaje) || 'No se pudo guardar el sticker.'); });
 
@@ -7296,15 +7323,20 @@ def establecer_permisos(data):
 def obtener_stickers(data):
     uid = (data or {}).get('usuario_id')
     if not uid or sid_a_usuario.get(request.sid) != uid:
-        return
-    conn = get_db()
+        return {'error': 'no_identificado'}
     try:
-        cursor = conn.cursor()
-        lista = _lista_stickers(cursor, uid)
-        cursor.close()
-    finally:
-        conn.close()
+        conn = get_db()
+        try:
+            cursor = conn.cursor()
+            lista = _lista_stickers(cursor, uid)
+            cursor.close()
+        finally:
+            conn.close()
+    except Exception as e:
+        print('obtener_stickers falló:', repr(e), flush=True)
+        return {'error': 'bd'}
     emit('stickers_cargados', {'stickers': lista})
+    return {'stickers': lista}
 
 @socketio.on('agregar_sticker')
 def agregar_sticker(data):
