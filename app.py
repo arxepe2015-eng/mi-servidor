@@ -76,10 +76,10 @@ DB_POOL_MAX = 20
 _pool_lock = threading.Lock()
 
 def _crear_pool():
-    # Opciones: keepalives (Neon corta las conexiones inactivas), tiempo máximo para conectar y para que una
-    # conexión olvidada dentro de una transacción no deje bloqueado al resto (idle_in_transaction_session_timeout).
+    # Opciones: keepalives (Neon corta las conexiones inactivas) y tiempo máximo para conectar.
+    # Ojo: el pooler de Neon no admite parámetros de arranque como idle_in_transaction_session_timeout.
     return ThreadedConnectionPool(1, DB_POOL_MAX, DATABASE_URL, cursor_factory=RealDictCursor,
-                                  options='-c timezone=UTC -c idle_in_transaction_session_timeout=120000',
+                                  options='-c timezone=UTC',
                                   connect_timeout=10, keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
 
 if DATABASE_URL:
@@ -5395,7 +5395,6 @@ def _generar_exportacion():
         cursor = conn.cursor()
         # Una sola "foto" consistente de la base de datos durante toda la descarga.
         cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        cursor.execute("SET LOCAL idle_in_transaction_session_timeout = 0")  # la descarga puede ir lenta
         tablas = _tablas_publicas(cursor)
         yield linea({'arxechat_export': 1, 'fecha': datetime.datetime.utcnow().isoformat(), 'tablas': tablas})
         for t in tablas:
@@ -5438,7 +5437,6 @@ def admin_api_importar():
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("SET LOCAL idle_in_transaction_session_timeout = 0")  # la subida puede ir lenta
         existentes = _tablas_publicas(cursor)
         if not existentes:
             conn.rollback()
