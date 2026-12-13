@@ -1013,6 +1013,10 @@ HTML_LAYOUT = """
         .stk-editando .stk-item { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
         .stk-item.stk-sel { outline: 2px solid var(--accent); outline-offset: -2px; }
         .stk-item.stk-sel .stk-circ { background: var(--accent); border-color: var(--accent); }
+        .stickers-box { position: relative; }
+        .stickers-box.stk-soltar { outline: 3px dashed #2ecc71; outline-offset: -3px; background-color: rgba(46,204,113,0.16); }
+        .stk-soltar-aviso { display: none; position: absolute; inset: 0; z-index: 5; align-items: center; justify-content: center; text-align: center; padding: 20px; border-radius: inherit; background: rgba(46,204,113,0.22); color: #fff; font-weight: bold; font-size: 1.05rem; pointer-events: none; text-shadow: 0 1px 3px rgba(0,0,0,0.6); }
+        .stickers-box.stk-soltar .stk-soltar-aviso { display: flex; }
         .stk-item.stk-arrastrando { transform: scale(1.12); box-shadow: 0 6px 18px rgba(0,0,0,0.45); z-index: 2; opacity: 0.92; }
         .stk-vacio { grid-column: 1 / -1; text-align: center; color: var(--text-sub); padding: 18px 0; font-size: 0.9rem; }
         .stk-botones { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -1161,7 +1165,8 @@ HTML_LAYOUT = """
     </div>
 
     <div class="modal-overlay" id="stickersModal" style="display:none;" onclick="if(event.target===this)cerrarStickers()">
-        <div class="modal-box stickers-box">
+        <div class="modal-box stickers-box" id="stickersBox">
+            <div class="stk-soltar-aviso">Suelta el archivo para añadirlo como sticker</div>
             <h2>Stickers</h2>
             <div class="stk-nota" id="stkNota">Toca uno para enviarlo. Los animados (GIF o WebP animado) se siguen moviendo.</div>
             <div class="stk-grid" id="stkGrid"></div>
@@ -4650,6 +4655,28 @@ HTML_LAYOUT = """
             pintarStickers();
         }
 
+        // Arrastrar una imagen o GIF desde fuera (ordenador) al panel: se resalta en verde y al soltarla se añade como sticker.
+        (function () {
+            const caja = document.getElementById('stickersBox');
+            if (!caja) return;
+            let nivel = 0;
+            const esArchivo = (e) => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).indexOf('Files') >= 0);
+            const quitar = () => { nivel = 0; caja.classList.remove('stk-soltar'); };
+            caja.addEventListener('dragenter', (e) => { if (!esArchivo(e)) return; e.preventDefault(); nivel++; caja.classList.add('stk-soltar'); });
+            caja.addEventListener('dragover', (e) => { if (!esArchivo(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
+            caja.addEventListener('dragleave', (e) => { if (!esArchivo(e)) return; nivel = Math.max(0, nivel - 1); if (nivel === 0) caja.classList.remove('stk-soltar'); });
+            caja.addEventListener('drop', (e) => {
+                if (!esArchivo(e)) return;
+                e.preventDefault(); e.stopPropagation();
+                quitar();
+                const archivos = Array.from(e.dataTransfer.files || []);
+                if (archivos.length) procesarArchivosSticker(archivos);
+            });
+            // Si se suelta fuera de la caja, el navegador no debe abrir el archivo y salir de la web.
+            document.addEventListener('dragover', (e) => { if (esArchivo(e)) e.preventDefault(); });
+            document.addEventListener('drop', (e) => { if (esArchivo(e)) { e.preventDefault(); quitar(); } });
+        })();
+
         // Arrastrar para reordenar: mantener pulsado ~0,3 s y mover. Se mueven los otros stickers, no el que se arrastra.
         let stkDrag = null;
         function stkPointerDown(e, it) {
@@ -4795,6 +4822,9 @@ HTML_LAYOUT = """
         async function alElegirStickers(input) {
             const archivos = Array.from(input.files || []);
             input.value = '';
+            await procesarArchivosSticker(archivos);
+        }
+        async function procesarArchivosSticker(archivos) {
             for (const f of archivos) {
                 if (!/^image\\/(png|webp|gif|jpeg)$/.test(f.type)) { alert('"' + f.name + '": solo PNG, WebP, GIF o JPG.'); continue; }
                 let d = await leerComoDataUrl(f);
