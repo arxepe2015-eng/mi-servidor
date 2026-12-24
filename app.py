@@ -5741,6 +5741,17 @@ def _dispositivo_por_navegador(ua):
         return 'raspberrypi' if re.search(r'armv|aarch64|arm64', ua, re.I) else 'linux'
     return None
 
+sid_a_ua = {}   # sid -> dispositivo deducido del navegador al conectar (red de seguridad)
+
+@socketio.on('connect')
+def _al_conectar(auth=None):
+    try:
+        d = _dispositivo_por_navegador(request.headers.get('User-Agent', ''))
+        if d:
+            sid_a_ua[request.sid] = d
+    except Exception:
+        pass
+
 def _anotar_dispositivo(sid, valor):
     # Lo normal es que lo mande la web; si es una versión antigua que no lo envía, se deduce del navegador.
     if not (isinstance(valor, str) and valor in DISPOSITIVOS_VALIDOS):
@@ -5778,7 +5789,12 @@ def _dispositivo_publico(usuario_id):
         d = sid_a_dispositivo.get(sid)
         if d and (mejor is None or d[0] > mejor[0]):
             mejor = d
-    return mejor[1] if mejor else None
+    if mejor:
+        return mejor[1]
+    for sid in sids:
+        if sid_a_ua.get(sid):
+            return sid_a_ua[sid]
+    return None
 
 def _emitir_estado_en_linea(usuario_id):
     d = _dispositivo_publico(usuario_id)
@@ -5830,6 +5846,7 @@ def desconectar():
     contador_eventos_presencia['disconnect'] += 1
     chat_abierto_por_sid.pop(request.sid, None)
     sid_a_dispositivo.pop(request.sid, None)
+    sid_a_ua.pop(request.sid, None)
     usuario_id = sid_a_usuario.pop(request.sid, None)
     print(f'disconnect recibido, sid={request.sid}, usuario_id={usuario_id}', flush=True)
     if usuario_id is None:
@@ -6468,6 +6485,8 @@ def _asegurar_en_linea(uid):
         return
     estaba_desconectado = not sids
     usuario_a_sids.setdefault(uid, set()).add(request.sid)
+    _cargar_permiso_dispositivo(uid)
+    _anotar_dispositivo(request.sid, None)
     if estaba_desconectado:
         _emitir_estado_en_linea(uid)
 
