@@ -700,6 +700,9 @@ HTML_LAYOUT = """
         .qv-titulo { font-weight: 700; margin: 12px 0 4px; color: var(--accent); }
         .qv-fila { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px solid rgba(128,128,128,.25); }
         .qv-fila small, .qv-vacio { opacity: .7; }
+        .avatar-wrap { position: relative; display: inline-flex; flex: none; }
+        .disp-propio { position: absolute; top: -4px; right: -5px; width: 19px; height: 19px; box-sizing: border-box; border-radius: 50%; background: var(--bg-card); border: 2px solid var(--accent); color: var(--text-main); display: flex; align-items: center; justify-content: center; pointer-events: none; }
+        .disp-propio svg { width: 10px; height: 10px; fill: currentColor; }
         .ico-disp { width: 0.95em; height: 0.95em; vertical-align: -0.12em; margin-left: 4px; color: var(--text-sub); opacity: 0.9; flex: none; }
         .badge-verif { width: 2.3em; height: 2.3em; vertical-align: middle; margin: 0 0 0 4px; cursor: pointer; object-fit: contain; }
         .modal-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.8); display: flex; justify-content: center; align-items: center; z-index: 1000; }
@@ -1481,8 +1484,11 @@ HTML_LAYOUT = """
         <div class="sidebar">
             <div class="sidebar-header">
                 <button type="button" class="user-info-btn" onclick="abrirAjustes()" title="Ajustes de Perfil">
-                    <img id="myAvatarImg" class="user-avatar" style="display:none;">
-                    <div id="myAvatarText" class="user-avatar">U</div>
+                    <span class="avatar-wrap">
+                        <img id="myAvatarImg" class="user-avatar" style="display:none;">
+                        <div id="myAvatarText" class="user-avatar">U</div>
+                        <span class="disp-propio" id="myDispBadge" style="display:none;"></span>
+                    </span>
                     <div>
                         <div style="display:flex; align-items:center; gap:7px;">
                             <img id="myLogo" src="/favicon.png" alt="Arxechat" style="width:22px;height:22px;border-radius:6px;object-fit:cover;">
@@ -2158,6 +2164,7 @@ HTML_LAYOUT = """
             
             document.getElementById('myName').innerText = miUsuario.nombre;
             actualizarLogoPropio();
+            pintarDispositivoPropio();
             document.getElementById('myID').innerText = "ID: " + miUsuario.id;
             document.getElementById('modalMyID').innerText = "Tu ID: " + miUsuario.id;
             
@@ -3371,6 +3378,15 @@ HTML_LAYOUT = """
             return null;
         }
         const DISPOSITIVO_PROPIO = detectarDispositivo();
+        function pintarDispositivoPropio() {
+            const el = document.getElementById('myDispBadge');
+            if (!el) return;
+            const ic = DISPOSITIVO_PROPIO && ICONOS_DISPOSITIVO[DISPOSITIVO_PROPIO];
+            if (!ic) { el.style.display = 'none'; return; }
+            const nombre = NOMBRES_DISPOSITIVO[DISPOSITIVO_PROPIO] || '';
+            el.innerHTML = '<svg viewBox="0 0 24 24" role="img" aria-label="Estás en ' + nombre + '"><title>Estás en ' + nombre + '</title>' + ic + '</svg>';
+            el.style.display = 'flex';
+        }
         function htmlDispositivo(c) {
             if (!c || c.esGrupo || c.esGuardado || !c.en_linea || !c.dispositivo) return '';
             if (miUsuario && miUsuario.mostrar_dispositivos === false) return '';
@@ -5713,8 +5729,26 @@ def conectar(data):
     # y puede mandar los mensajes que tuviera en cola.
     return {'ok': True}
 
+def _dispositivo_por_navegador(ua):
+    ua = ua or ''
+    if re.search(r'Android', ua, re.I):
+        return 'android'
+    if re.search(r'iPhone|iPad|iPod|Macintosh|Mac OS X', ua, re.I):
+        return 'apple'
+    if re.search(r'Windows', ua, re.I):
+        return 'windows'
+    if re.search(r'Linux|X11', ua, re.I) and not re.search(r'CrOS', ua):
+        return 'raspberrypi' if re.search(r'armv|aarch64|arm64', ua, re.I) else 'linux'
+    return None
+
 def _anotar_dispositivo(sid, valor):
-    if isinstance(valor, str) and valor in DISPOSITIVOS_VALIDOS:
+    # Lo normal es que lo mande la web; si es una versión antigua que no lo envía, se deduce del navegador.
+    if not (isinstance(valor, str) and valor in DISPOSITIVOS_VALIDOS):
+        try:
+            valor = _dispositivo_por_navegador(request.headers.get('User-Agent', ''))
+        except Exception:
+            valor = None
+    if valor in DISPOSITIVOS_VALIDOS:
         sid_a_dispositivo[sid] = (time.time(), valor)
 
 def _cargar_permiso_dispositivo(usuario_id):
