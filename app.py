@@ -1598,6 +1598,7 @@ HTML_LAYOUT = """
             if (document.visibilityState === 'visible') {
                 socket.emit('usuario_activo', { usuario_id: miUsuario.id, dispositivo: DISPOSITIVO_PROPIO });
             }
+            setTimeout(refrescarEstados, 1500);
             if (contactoActivo) {
                 socket.emit('cargar_historial', { emisor: miUsuario.id, receptor: contactoActivo.id, esGrupo: contactoActivo.esGrupo });
                 if (!contactoActivo.esGrupo) socket.emit('consultar_estado_usuario', { usuario_id: contactoActivo.id });
@@ -1864,6 +1865,34 @@ HTML_LAYOUT = """
             if (fecha.toDateString() === ayer.toDateString()) return 'Últ. vez ayer a las ' + hora;
             const fechaTexto = fecha.toLocaleDateString();
             return 'Últ. vez ' + fechaTexto + ' a las ' + hora;
+        }
+
+        function refrescarEstados() {
+            if (!miUsuario || !socket.connected || !misContactos.length) return;
+            const ids = misContactos.filter(c => !c.esGrupo && !c.esGuardado).map(c => c.id);
+            if (!ids.length) return;
+            socket.emit('consultar_estados', { ids }, (res) => {
+                if (!res || typeof res !== 'object') return;
+                let cambio = false;
+                misContactos.forEach(c => {
+                    const r = res[String(c.id)];
+                    if (!r || c.esGrupo) return;
+                    const disp = r.en_linea ? (r.dispositivo || null) : null;
+                    if (!!c.en_linea !== !!r.en_linea || (c.dispositivo || null) !== disp) { c.en_linea = !!r.en_linea; c.dispositivo = disp; cambio = true; }
+                    if (!r.en_linea) c.ultima_conexion = r.ultima_conexion;
+                });
+                if (cambio) renderizarContactos();
+                if (contactoActivo && !contactoActivo.esGrupo) {
+                    const r = res[String(contactoActivo.id)];
+                    if (r) {
+                        const disp = r.en_linea ? (r.dispositivo || null) : null;
+                        contactoActivo.en_linea = !!r.en_linea;
+                        contactoActivo.dispositivo = disp;
+                        actualizarCabeceraNombre();
+                        document.getElementById('activeStatus').innerText = r.en_linea ? 'En línea' : formatearUltimaConexion(r.ultima_conexion);
+                    }
+                }
+            });
         }
 
         socket.on('estado_usuario', (data) => {
@@ -2204,6 +2233,7 @@ HTML_LAYOUT = """
                 informarChatAbierto(true);
                 // Y se vuelve a preguntar cómo está la persona del chat abierto, por si yo me perdí su aviso.
                 if (contactoActivo && !contactoActivo.esGrupo) socket.emit('consultar_estado_usuario', { usuario_id: contactoActivo.id });
+                refrescarEstados();
             }, 20000);
             document.addEventListener('visibilitychange', () => {
                 if (!miUsuario) return;
@@ -3170,6 +3200,7 @@ HTML_LAYOUT = """
                 }
             }
             contactosDelServidor = true;
+            setTimeout(refrescarEstados, 800);
             // El chat que tengo abierto y a la vista nunca enseña contador de "sin leer".
             if (contactoActivo && document.visibilityState === 'visible') {
                 const act = lista.find(x => x.id === contactoActivo.id);
@@ -5876,6 +5907,32 @@ def consultar_estado_usuario(data):
         ultima = fila['ultima_conexion'].isoformat() + 'Z' if fila and fila['ultima_conexion'] else None
     emit('estado_usuario', {'usuario_id': usuario_id, 'en_linea': en_linea, 'ultima_conexion': ultima,
                             'dispositivo': _dispositivo_publico(usuario_id) if en_linea else None})
+
+@socketio.on('consultar_estados')
+def consultar_estados(data):
+    """Estado en línea / última vez de varios contactos de golpe (para que la lista no se quede desfasada)."""
+    ids = [str(x) for x in (data.get('ids') or [])][:400] if isinstance(data, dict) else []
+    _limpiar_conexiones_muertas()
+    res = {}
+    fuera = []
+    for uid in ids:
+        if usuario_a_sids.get(uid):
+            res[uid] = {'en_linea': True, 'ultima_conexion': None, 'dispositivo': _dispositivo_publico(uid)}
+        else:
+            fuera.append(uid)
+    if fuera:
+        conn = get_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT id, ultima_conexion FROM usuarios WHERE id::text = ANY(%s)", (fuera,))
+            filas = {str(f['id']): f['ultima_conexion'] for f in cursor.fetchall()}
+            cursor.close()
+        finally:
+            conn.close()
+        for uid in fuera:
+            u = filas.get(uid)
+            res[uid] = {'en_linea': False, 'ultima_conexion': (u.isoformat() + 'Z') if u else None, 'dispositivo': None}
+    return res
 
 @socketio.on('guardar_suscripcion_push')
 def guardar_suscripcion_push(data):
