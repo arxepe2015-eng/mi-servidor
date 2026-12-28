@@ -381,7 +381,6 @@ def _init_db_una_vez():
     cursor.execute("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS mostrar_dispositivos BOOLEAN DEFAULT TRUE")
     cursor.execute("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS permitir_reenviar BOOLEAN DEFAULT TRUE")
     cursor.execute("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS permitir_guardar_stickers BOOLEAN DEFAULT TRUE")
-    cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS orden INTEGER")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_contactos_mi_id ON contactos (mi_id, contacto_id)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_miembros_grupo_usuario ON miembros_grupo (usuario_id, grupo_id)")
 
@@ -418,6 +417,7 @@ def _init_db_una_vez():
     # Un sticker se guarda UNA vez; los mensajes solo llevan su número. "origen_id" = copia guardada de otra persona
     # (sin repetir la imagen). "coleccion" = sale en el panel de stickers del usuario.
     cursor.execute("ALTER TABLE stickers ALTER COLUMN data DROP NOT NULL")
+    cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS orden INTEGER")
     cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS coleccion BOOLEAN DEFAULT TRUE")
     cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS origen_id INTEGER")
     cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS hash TEXT")
