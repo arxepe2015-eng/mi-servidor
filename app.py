@@ -3403,6 +3403,8 @@ HTML_LAYOUT = """
             if (/Windows/i.test(ua)) return 'windows';
             if (/Linux|X11/i.test(ua) && !/CrOS/i.test(ua)) {
                 // Raspberry Pi OS: Linux con procesador ARM (el navegador no dice el modelo, así que es una aproximación).
+                // Un móvil o tablet Android con "sitio de escritorio" también dice Linux + ARM: si tiene pantalla táctil, es Android.
+                if (navigator.maxTouchPoints > 0) return 'android';
                 if (/armv|aarch64|arm64/i.test(ua) || /armv|aarch64|arm/i.test(plat)) return 'raspberrypi';
                 return 'linux';
             }
