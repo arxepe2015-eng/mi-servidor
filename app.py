@@ -381,6 +381,7 @@ def _init_db_una_vez():
     cursor.execute("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS mostrar_dispositivos BOOLEAN DEFAULT TRUE")
     cursor.execute("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS permitir_reenviar BOOLEAN DEFAULT TRUE")
     cursor.execute("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS permitir_guardar_stickers BOOLEAN DEFAULT TRUE")
+    cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS orden INTEGER")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_contactos_mi_id ON contactos (mi_id, contacto_id)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_miembros_grupo_usuario ON miembros_grupo (usuario_id, grupo_id)")
 
@@ -417,7 +418,6 @@ def _init_db_una_vez():
     # Un sticker se guarda UNA vez; los mensajes solo llevan su número. "origen_id" = copia guardada de otra persona
     # (sin repetir la imagen). "coleccion" = sale en el panel de stickers del usuario.
     cursor.execute("ALTER TABLE stickers ALTER COLUMN data DROP NOT NULL")
-    cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS orden INTEGER")
     cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS coleccion BOOLEAN DEFAULT TRUE")
     cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS origen_id INTEGER")
     cursor.execute("ALTER TABLE stickers ADD COLUMN IF NOT EXISTS hash TEXT")
@@ -5403,6 +5403,23 @@ def icon():
 @app.route('/push-public-key')
 def push_public_key():
     return jsonify({'publicKey': VAPID_PUBLIC_KEY})
+
+@app.route('/diag-dispositivos')
+def diag_dispositivos():
+    """Diagnóstico del logo de dispositivo. Solo con la clave de administrador: /diag-dispositivos?clave=..."""
+    enviada = request.args.get('clave', '')
+    if not INSIGNIAS_KEY or not hmac.compare_digest(enviada.encode('utf-8'), INSIGNIAS_KEY.encode('utf-8')):
+        return jsonify({'error': 'No autorizado'}), 401
+    res = {}
+    for uid, sids in list(usuario_a_sids.items()):
+        res[str(uid)] = {
+            'conexiones': len(sids),
+            'permite_ver_dispositivo': ver_dispositivo.get(uid, 'sin_cargar(=si)'),
+            'dispositivo_enviado': _dispositivo_publico(uid),
+            'por_cliente': [sid_a_dispositivo[x][1] for x in sids if x in sid_a_dispositivo],
+            'por_navegador': [sid_a_ua[x] for x in sids if x in sid_a_ua],
+        }
+    return jsonify({'build': 'dispositivo-diag-1', 'en_linea': res})
 
 @app.route('/healthz')
 def healthz():
