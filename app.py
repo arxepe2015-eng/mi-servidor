@@ -1326,6 +1326,18 @@ HTML_LAYOUT = """
                             </span>
                             <input type="checkbox" id="chkMostrarDispositivos" checked onchange="cambiarPermisos()">
                         </label>
+                        <div style="padding: 6px 0 10px;">
+                            <b>Logo de este dispositivo</b>
+                            <span class="aj-sub" style="display:block;">El navegador no dice si es una Raspberry Pi, así que si te sale mal el logo, elígelo aquí. Solo afecta a este dispositivo.</span>
+                            <select id="selDispositivoPropio" onchange="cambiarDispositivoPropio()" style="width:100%; margin-top:6px;">
+                                <option value="">Automático</option>
+                                <option value="android">Android</option>
+                                <option value="apple">Apple</option>
+                                <option value="windows">Windows</option>
+                                <option value="raspberrypi">Raspberry Pi</option>
+                                <option value="linux">Linux</option>
+                            </select>
+                        </div>
                         <label class="aj-interruptor">
                             <span>
                                 <b>Permitir que reenvíen tus mensajes</b>
@@ -2575,6 +2587,7 @@ HTML_LAYOUT = """
         }
         function abrirAjustes() {
             ajustesSeccion('general');
+            document.getElementById('selDispositivoPropio').value = dispositivoElegido() || '';
             pintarPermisosPropios(miUsuario && miUsuario.permitir_reenviar, miUsuario && miUsuario.permitir_guardar_stickers, miUsuario && miUsuario.permitir_ver_dispositivo, miUsuario && miUsuario.mostrar_dispositivos);
             if (miUsuario) socket.emit('permisos_usuarios', { ids: [miUsuario.id] }, (res) => {
                 const p = res && res.permisos && res.permisos[miUsuario.id];
@@ -3410,7 +3423,17 @@ HTML_LAYOUT = """
             }
             return null;
         }
-        const DISPOSITIVO_PROPIO = detectarDispositivo();
+        function dispositivoElegido() {
+            try { const v = localStorage.getItem('arxechat_dispositivo'); return (v && ICONOS_DISPOSITIVO[v]) ? v : null; } catch (e) { return null; }
+        }
+        let DISPOSITIVO_PROPIO = dispositivoElegido() || detectarDispositivo();
+        function cambiarDispositivoPropio() {
+            const v = document.getElementById('selDispositivoPropio').value;
+            try { if (v) localStorage.setItem('arxechat_dispositivo', v); else localStorage.removeItem('arxechat_dispositivo'); } catch (e) {}
+            DISPOSITIVO_PROPIO = dispositivoElegido() || detectarDispositivo();
+            pintarDispositivoPropio();
+            if (miUsuario && socket.connected) socket.emit('usuario_activo', { usuario_id: miUsuario.id, dispositivo: DISPOSITIVO_PROPIO });
+        }
         function pintarDispositivoPropio() {
             const el = document.getElementById('myDispBadge');
             if (!el) return;
