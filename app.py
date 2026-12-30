@@ -5448,16 +5448,16 @@ def diag_dispositivos():
         conn = get_db()
         try:
             cursor = conn.cursor()
-            cursor.execute("SELECT id::text AS id, permitir_ver_dispositivo AS p, mostrar_dispositivos AS m FROM usuarios WHERE id::text = ANY(%s)", ([str(k) for k in res],))
+            extra = [x.strip() for x in request.args.get('ids', '').split(',') if x.strip()]
+            cursor.execute("SELECT id::text AS id, permitir_ver_dispositivo AS p, mostrar_dispositivos AS m FROM usuarios WHERE id::text = ANY(%s)", ([str(k) for k in res] + extra,))
             for f in cursor.fetchall():
-                if f['id'] in res:
-                    res[f['id']]['en_base_de_datos'] = {'permitir_ver_dispositivo': f['p'], 'mostrar_dispositivos': f['m']}
+                res.setdefault(f['id'], {'conexiones': 0})['en_base_de_datos'] = {'permitir_ver_dispositivo': f['p'], 'mostrar_dispositivos': f['m']}
             cursor.close()
         finally:
             conn.close()
     except Exception as e:
         res['_error_bd'] = repr(e)
-    return jsonify({'build': 'dispositivo-diag-2', 'en_linea': res})
+    return jsonify({'build': 'dispositivo-diag-3', 'en_linea': res})
 
 @app.route('/healthz')
 def healthz():
