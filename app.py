@@ -1881,7 +1881,7 @@ HTML_LAYOUT = """
 
         function refrescarEstados() {
             if (!miUsuario || !socket.connected || !misContactos.length) return;
-            const ids = misContactos.filter(c => !c.esGrupo && !c.esGuardado).map(c => c.id);
+            const ids = misContactos.filter(c => !c.esGrupo).map(c => c.id);
             if (!ids.length) return;
             socket.emit('consultar_estados', { ids }, (res) => {
                 if (!res || typeof res !== 'object') return;
@@ -3444,7 +3444,7 @@ HTML_LAYOUT = """
             el.style.display = 'flex';
         }
         function htmlDispositivo(c) {
-            if (!c || c.esGrupo || c.esGuardado || !c.en_linea || !c.dispositivo) return '';
+            if (!c || c.esGrupo || !c.en_linea || !c.dispositivo) return '';
             if (miUsuario && miUsuario.mostrar_dispositivos === false) return '';
             const ic = ICONOS_DISPOSITIVO[c.dispositivo];
             if (!ic) return '';
