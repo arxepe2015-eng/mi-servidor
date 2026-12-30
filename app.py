@@ -20,7 +20,8 @@ from flask_socketio import SocketIO, emit, rooms
 from pywebpush import webpush, WebPushException
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = 'arxechat_clave_secreta_123'
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'arxechat_clave_secreta_123')
+EN_VERCEL = bool(os.environ.get('VERCEL'))
 
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading', max_http_buffer_size=10 * 1024 * 1024, ping_interval=10, ping_timeout=8)
 
@@ -1578,7 +1579,7 @@ HTML_LAYOUT = """
         window.addEventListener('orientationchange', () => setTimeout(ajustarAlturaApp, 250));
         if (window.visualViewport) window.visualViewport.addEventListener('resize', ajustarAlturaApp);
 
-        const socket = io();
+        const socket = io({ transports: ['websocket'], reconnection: true, reconnectionAttempts: Infinity, reconnectionDelay: 500, reconnectionDelayMax: 5000 });
         let esPrimeraConexion = true;
 
         let temporizadorAviso = null;
@@ -7863,7 +7864,9 @@ def _migraciones_en_orden():
     except Exception as e:
         print('Limpieza de archivos falló:', repr(e))
 
-if DATABASE_URL:
+if DATABASE_URL and not EN_VERCEL:
+    # En Vercel no hay un proceso permanente: las migraciones pesadas ya están hechas
+    # en Neon y no deben relanzarse en cada arranque en frío de una función.
     threading.Thread(target=_migraciones_en_orden, daemon=True).start()
 
 @socketio.on('mensaje_enviado')
