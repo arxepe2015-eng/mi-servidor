@@ -18,6 +18,10 @@ from psycopg2.pool import ThreadedConnectionPool
 from flask import Flask, render_template_string, jsonify, Response, request
 from flask_socketio import SocketIO, emit, rooms
 from pywebpush import webpush, WebPushException
+from dataclasses import asdict
+
+# ArxBot - Chatbot integrado
+import arxbot
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = 'arxechat_clave_secreta_123'
@@ -510,6 +514,380 @@ def init_db():
 
 if DATABASE_URL:
     init_db()
+
+# ============================================================
+# ARXBOT — JavaScript inyectado en HTML_LAYOUT
+# ============================================================
+ARXBOT_JS = r"""
+<script>
+// ===== ARXBOT — Chatbot estilo Meta AI =====
+let arxBotState = {
+    open: false,
+    messages: [],
+    wordCount: 0,
+    wordLimit: 5000,
+    currentTier: 1,
+    currentEffort: 'medium',
+    models: [],
+    config: {}
+};
+
+function abrirArxBot() {
+    const modal = document.getElementById('arxBotModal');
+    if (!modal) return;
+    arxBotState.open = true;
+    modal.style.display = 'flex';
+    document.body.style.overflow = 'hidden';
+    arxBotCargarEstado();
+    arxBotScrollAbajo();
+}
+
+function cerrarArxBot() {
+    const modal = document.getElementById('arxBotModal');
+    if (!modal) return;
+    arxBotState.open = false;
+    modal.style.display = 'none';
+    document.body.style.overflow = '';
+}
+
+function abrirArxBotConfig() {
+    cerrarArxBot();
+    const modal = document.getElementById('arxBotConfigModal');
+    if (!modal) return;
+    modal.style.display = 'flex';
+    document.body.style.overflow = 'hidden';
+    arxBotCargarConfig();
+}
+
+function cerrarArxBotConfig() {
+    const modal = document.getElementById('arxBotConfigModal');
+    if (!modal) return;
+    modal.style.display = 'none';
+    document.body.style.overflow = '';
+    abrirArxBot(); // volver al chat
+}
+
+async function arxBotCargarEstado() {
+    try {
+        const res = await socket.emitWithAck('arxbot_abrir', {});
+        if (res.ok) {
+            arxBotState.messages = res.history || [];
+            arxBotState.wordCount = res.word_count || 0;
+            arxBotState.wordLimit = res.word_limit || 5000;
+            arxBotState.models = res.models || [];
+            arxBotState.config = res.config || {};
+            arxBotRenderMensajes();
+            arxBotActualizarWordCount();
+            arxBotActualizarModeloUI();
+        }
+    } catch (e) {
+        console.error('Error cargando ArxBot:', e);
+    }
+}
+
+async function arxBotCargarConfig() {
+    try {
+        const res = await socket.emitWithAck('arxbot_config', {});
+        if (res.ok) {
+            const cfg = res.config || {};
+            document.getElementById('arxBotMaxWords').value = cfg.max_words || 5000;
+            document.getElementById('arxBotFileGen').checked = cfg.file_gen_enabled !== false;
+            document.getElementById('arxBotAutoReact').checked = cfg.auto_reaction_probability > 0;
+
+            // APIs
+            const apisList = document.getElementById('arxBotApisList');
+            if (apisList && res.models) {
+                // Agrupar por proveedor
+                const byProvider = {};
+                res.models.forEach(m => {
+                    if (!byProvider[m.provider]) byProvider[m.provider] = [];
+                    byProvider[m.provider].push(m);
+                });
+                let html = '';
+                for (const [provider, models] of Object.entries(byProvider)) {
+                    html += '<div style=\"margin-bottom:12px;\"><b style=\"color:var(--accent);\">' + provider.toUpperCase() + '</b> (' + models.length + ' modelos)';
+                    models.forEach(m => {
+                        const tierLabel = m.tier === 1 ? '🔥' : m.tier === 2 ? '⚡' : '🛡️';
+                        const exhausted = m.quota_exhausted ? ' <span style=\"color:#ea4335;\">(cuota agotada)</span>' : '';
+                        html += '<div style=\"font-size:0.8rem; color:var(--text-sub); padding-left:12px;\">' + tierLabel + ' ' + m.name + ' (effort: ' + m.effort + ')' + exhausted + '</div>';
+                    });
+                    html += '</div>';
+                }
+                if (!html) html = '<div style=\"color:var(--text-sub); font-size:0.85rem;\">No hay APIs configuradas. Añade una abajo.</div>';
+                apisList.innerHTML = html;
+            }
+        }
+    } catch (e) {
+        console.error('Error cargando config ArxBot:', e);
+    }
+}
+
+function arxBotRenderMensajes() {
+    const container = document.getElementById('arxBotMessages');
+    if (!container) return;
+    container.innerHTML = '';
+    arxBotState.messages.forEach(msg => {
+        const div = document.createElement('div');
+        div.className = 'arxbot-msg ' + (msg.role === 'user' ? 'user' : 'bot');
+        div.dataset.msgId = msg.id;
+
+        let meta = '';
+        if (msg.role === 'assistant' && msg.model) {
+            const tierIcon = msg.model.tier === 1 ? '🔥' : msg.model.tier === 2 ? '⚡' : '🛡️';
+            meta = '<div class=\"arxbot-msg-meta\" style=\"font-size:0.65rem; color:var(--text-sub); margin-top:4px; display:flex; gap:8px; align-items:center;\">' +
+                '<span>' + tierIcon + ' ' + (msg.model.provider || '') + ' · ' + (msg.model.name || msg.model.model || '') + '</span>' +
+                '<span style=\"background:var(--accent); color:white; padding:1px 5px; border-radius:6px; font-weight:600; font-size:0.55rem;\">' + (msg.model.effort || '') + '</span>' +
+            '</div>';
+        }
+
+        let reactionsHtml = '';
+        if (msg.reactions && msg.reactions.length) {
+            reactionsHtml = '<div class=\"arxbot-reactions\" style=\"display:flex; gap:4px; margin-top:4px;\">' + msg.reactions.map(e => '<span class=\"reaction-emoji\" style=\"font-size:0.85rem; cursor:pointer;\" title=\"' + msg.reactions.filter(r=>r===e).length + '\">' + e + '</span>').join('') + '</div>';
+        }
+
+        const time = new Date(msg.timestamp * 1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+        const isUser = msg.role === 'user';
+
+        div.innerHTML = '<div class=\"arxbot-msg-bubble\" style=\"max-width:80%; padding:10px 14px; border-radius:12px; ' + (isUser ? 'background:var(--accent); color:white; align-self:flex-end; border-bottom-right-radius:3px;' : 'background:var(--bg-header); color:var(--text-main); align-self:flex-start; border-bottom-left-radius:3px;') + '\">' +
+            '<div class=\"arxbot-msg-text\" style=\"word-wrap:break-word; white-space:pre-wrap;\">' + escapeHtml(msg.content) + '</div>' +
+            meta +
+            reactionsHtml +
+        '</div>' +
+        '<div class=\"arxbot-msg-time\" style=\"font-size:0.6rem; color:var(--text-sub); margin-top:2px; ' + (isUser ? 'text-align:right;' : '') + '\">' + time + '</div>';
+        container.appendChild(div);
+    });
+    arxBotScrollAbajo();
+}
+
+function arxBotActualizarWordCount() {
+    const el = document.getElementById('arxBotWordCount');
+    if (el) {
+        const pct = Math.round((arxBotState.wordCount / arxBotState.wordLimit) * 100);
+        el.textContent = arxBotState.wordCount.toLocaleString() + ' / ' + arxBotState.wordLimit.toLocaleString() + ' palabras (' + pct + '%)';
+        el.style.color = pct > 90 ? '#ea4335' : pct > 70 ? '#f59e0b' : 'var(--text-sub)';
+    }
+}
+
+function arxBotActualizarModeloUI() {
+    const modelEl = document.getElementById('arxBotCurrentModel');
+    const effortEl = document.getElementById('arxBotCurrentEffort');
+    if (modelEl && arxBotState.models.length) {
+        // Mostrar modelo actual basado en tier/effort seleccionado
+        const match = arxBotState.models.find(m => m.tier === arxBotState.currentTier && m.effort === arxBotState.currentEffort);
+        if (match) {
+            modelEl.textContent = match.name;
+            effortEl.textContent = arxBotState.currentEffort;
+        }
+    }
+}
+
+async function arxBotEnviar() {
+    const input = document.getElementById('arxBotInput');
+    const texto = input.value.trim();
+    if (!texto) return;
+
+    input.value = '';
+    arxBotSetEnviando(true);
+
+    try {
+        const res = await socket.emitWithAck('arxbot_enviar', {
+            texto: texto,
+            tier: arxBotState.currentTier,
+            effort: arxBotState.currentEffort
+        });
+
+        if (res.ok) {
+            // Añadir mensaje usuario
+            arxBotState.messages.push({
+                id: res.user_msg_id,
+                role: 'user',
+                content: texto,
+                timestamp: Date.now() / 1000
+            });
+            // Añadir respuesta bot
+            arxBotState.messages.push({
+                id: res.bot_msg_id,
+                role: 'assistant',
+                content: res.content,
+                timestamp: Date.now() / 1000,
+                model: {
+                    model: res.model,
+                    provider: res.provider,
+                    tier: res.tier,
+                    effort: res.effort
+                },
+                reactions: res.bot_reaction ? [res.bot_reaction] : []
+            });
+            arxBotState.wordCount = res.word_count;
+            arxBotRenderMensajes();
+            arxBotActualizarWordCount();
+        } else {
+            arxBotMostrarError(res.error || 'Error desconocido');
+        }
+    } catch (e) {
+        arxBotMostrarError(e.message || 'Error de conexión');
+    } finally {
+        arxBotSetEnviando(false);
+    }
+}
+
+function arxBotSetEnviando(escribiendo) {
+    const typing = document.getElementById('arxBotTyping');
+    const btn = document.querySelector('#arxBotModal .send-btn');
+    if (typing) typing.style.display = escribiendo ? 'block' : 'none';
+    if (btn) btn.disabled = escribiendo;
+}
+
+function arxBotMostrarError(msg) {
+    const container = document.getElementById('arxBotMessages');
+    if (!container) return;
+    const div = document.createElement('div');
+    div.className = 'arxbot-msg error';
+    div.innerHTML = '<div class=\"arxbot-msg-bubble\" style=\"background:#ea433522; color:#ea4335; border:1px solid #ea4335; padding:10px 14px; border-radius:12px; max-width:90%;\">' + escapeHtml(msg) + '</div>';
+    container.appendChild(div);
+    arxBotScrollAbajo();
+}
+
+function arxBotScrollAbajo() {
+    const container = document.getElementById('arxBotMessages');
+    if (container) container.scrollTop = container.scrollHeight;
+}
+
+async function arxBotReaccionar(msgId, emoji) {
+    try {
+        const res = await socket.emitWithAck('arxbot_reaccion', { msg_id: msgId, emoji: emoji, add: true });
+        if (res.ok) {
+            // Actualizar UI local
+            const msg = arxBotState.messages.find(m => m.id === msgId);
+            if (msg) {
+                if (!msg.reactions) msg.reactions = [];
+                if (!msg.reactions.includes(emoji)) msg.reactions.push(emoji);
+            }
+            arxBotRenderMensajes();
+        }
+    } catch (e) {
+        console.error('Error reaccionando:', e);
+    }
+}
+
+async function arxBotAgregarApi() {
+    const name = prompt('Nombre de la API (NVIDIA u OpenRouter):');
+    if (!name) return;
+    const base_url = prompt('Base URL (ej: https://integrate.api.nvidia.com/v1):');
+    if (!base_url) return;
+    const api_key = prompt('API Key:');
+    if (!api_key) return;
+
+    try {
+        const res = await fetch('/api/arxbot/apis', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-User-ID': miUsuario?.id },
+            body: JSON.stringify({ name, base_url, api_key })
+        });
+        const data = await res.json();
+        if (data.ok) {
+            alert('API añadida correctamente');
+            arxBotCargarConfig();
+        } else {
+            alert('Error: ' + (data.error || 'desconocido'));
+        }
+    } catch (e) {
+        alert('Error de conexión: ' + e.message);
+    }
+}
+
+async function arxBotGuardarConfig() {
+    const updates = {
+        max_words: parseInt(document.getElementById('arxBotMaxWords').value) || 5000,
+        file_gen_enabled: document.getElementById('arxBotFileGen').checked,
+        auto_reaction_probability: document.getElementById('arxBotAutoReact').checked ? 0.15 : 0
+    };
+    try {
+        const res = await fetch('/api/arxbot/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-User-ID': miUsuario?.id },
+            body: JSON.stringify(updates)
+        });
+        const data = await res.json();
+        if (data.ok) {
+            arxBotState.wordLimit = updates.max_words;
+            arxBotActualizarWordCount();
+        }
+    } catch (e) {
+        console.error('Error guardando config:', e);
+    }
+}
+
+async function arxBotLimpiarHistorial() {
+    if (!confirm('¿Seguro que quieres borrar TODO el historial del chatbot?')) return;
+    try {
+        const res = await fetch('/api/arxbot/history', {
+            method: 'DELETE',
+            headers: { 'X-User-ID': miUsuario?.id }
+        });
+        const data = await res.json();
+        if (data.ok) {
+            arxBotState.messages = [];
+            arxBotState.wordCount = 0;
+            arxBotRenderMensajes();
+            arxBotActualizarWordCount();
+        }
+    } catch (e) {
+        console.error('Error limpiando historial:', e);
+    }
+}
+
+function arxBotHandleFile(input) {
+    const file = input.files[0];
+    if (!file) return;
+    // Por ahora solo mostramos nombre; la generación real es del bot
+    alert('Archivo seleccionado: ' + file.name + '\n(El bot puede generar archivos en sus respuestas)');
+    input.value = '';
+}
+
+// Escuchar Enter en input
+document.addEventListener('DOMContentLoaded', () => {
+    const input = document.getElementById('arxBotInput');
+    if (input) {
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                arxBotEnviar();
+            }
+        });
+    }
+
+    // Tier / Effort change
+    const tierSel = document.getElementById('arxBotTier');
+    const effortSel = document.getElementById('arxBotEffort');
+    if (tierSel) tierSel.addEventListener('change', () => {
+        arxBotState.currentTier = parseInt(tierSel.value);
+        arxBotActualizarModeloUI();
+    });
+    if (effortSel) effortSel.addEventListener('change', () => {
+        arxBotState.currentEffort = effortSel.value;
+        arxBotActualizarModeloUI();
+    });
+});
+
+// Helper para ack en socket
+socket.emitWithAck = function(event, data) {
+    return new Promise((resolve, reject) => {
+        socket.emit(event, data, (response) => {
+            if (response && response.ok !== undefined) resolve(response);
+            else reject(new Error('Sin respuesta válida'));
+        });
+        setTimeout(() => reject(new Error('Timeout')), 30000);
+    });
+};
+
+function escapeHtml(text) {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+}
+</script>
+"""
 
 ADMIN_HTML = r"""<!DOCTYPE html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1070,6 +1448,41 @@ HTML_LAYOUT = """
         body.sin-cristal .sidebar, body.sin-cristal .chat-area { background: var(--bg-card); }
         body.sin-cristal .chat-area { background: var(--bg-body); }
         body.sin-cristal .message { background-image: none; }
+
+        /* ===== ARXBOT ESTILOS ===== */
+        .arxbot-btn-wrapper { animation: slideUp 0.3s ease-out; }
+        @keyframes slideUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        .arxbot-btn:hover { background: var(--bg-input) !important; border-color: var(--accent) !important; }
+        .arxbot-btn:active { transform: scale(0.98); }
+        .arxbot-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+        .arxbot-modal-header { position: sticky; top: 0; z-index: 10; }
+        .arxbot-config-btn:hover { background: var(--bg-header) !important; }
+
+        .arxbot-msg { display: flex; flex-direction: column; gap: 2px; animation: fadeIn 0.2s ease-out; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+        .arxbot-msg.user { align-items: flex-end; }
+        .arxbot-msg.bot { align-items: flex-start; }
+        .arxbot-msg.error { align-items: center; width: 100%; }
+        .arxbot-msg-meta { opacity: 0.8; }
+        .arxbot-reactions { padding-left: 4px; }
+        .reaction-emoji:hover { transform: scale(1.3); filter: drop-shadow(0 0 4px currentColor); }
+
+        .arxbot-input-area { position: sticky; bottom: 0; z-index: 5; }
+        #arxBotInput:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px rgba(0,168,132,0.2); }
+        #arxBotTier, #arxBotEffort { cursor: pointer; }
+        #arxBotTier:focus, #arxBotEffort:focus { outline: none; border-color: var(--accent); }
+
+        #arxBotTyping { animation: pulse 1.5s infinite; }
+        @keyframes pulse { 0%, 100% { opacity: 0.5; } 50% { opacity: 1; } }
+
+        .arxbot-avatar { box-shadow: 0 2px 8px rgba(0,168,132,0.4); }
+
+        /* Scrollbar para mensajes */
+        .arxbot-messages::-webkit-scrollbar { width: 6px; }
+        .arxbot-messages::-webkit-scrollbar-track { background: transparent; }
+        .arxbot-messages::-webkit-scrollbar-thumb { background: var(--border-color); border-radius: 3px; }
+        .arxbot-messages::-webkit-scrollbar-thumb:hover { background: var(--accent); }
     </style>
 </head>
 <body>
@@ -1199,6 +1612,94 @@ HTML_LAYOUT = """
                 <button type="button" class="btn-action" id="stkBtnEditar" onclick="alternarEdicionStickers()">Editar</button>
                 <button type="button" class="btn-action btn-danger" id="stkBtnBorrarSel" style="display:none;" onclick="borrarStickersSeleccionados()">Borrar</button>
                 <button type="button" class="btn-action" onclick="cerrarStickers()">Cerrar</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ArxBot Modal -->
+    <div class="modal-overlay" id="arxBotModal" style="display:none; z-index:1200;" onclick="if(event.target===this)cerrarArxBot()">
+        <div class="modal-box" style="max-width:420px; width:94%; height:85vh; max-height:700px; display:flex; flex-direction:column; background:var(--bg-card); border-radius:16px; overflow:hidden;">
+            <div class="arxbot-modal-header" style="background:var(--bg-header); padding:14px 16px; display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid var(--border-color); flex-shrink:0;">
+                <div style="display:flex; align-items:center; gap:10px;">
+                    <span class="arxbot-avatar" style="width:36px; height:36px; border-radius:50%; background:linear-gradient(135deg,#00a884,#00775a); display:flex; align-items:center; justify-content:center; color:white; font-size:1.1rem;">🤖</span>
+                    <div>
+                        <div id="arxBotModalName" style="font-weight:600; font-size:1rem;">Arxechat</div>
+                        <div id="arxBotModalModel" style="font-size:0.7rem; color:var(--text-sub); display:flex; align-items:center; gap:6px;">
+                            <span id="arxBotCurrentModel">Sin modelo</span>
+                            <span id="arxBotCurrentEffort" style="background:var(--accent); color:white; padding:1px 6px; border-radius:8px; font-weight:600; font-size:0.6rem;"></span>
+                        </div>
+                    </div>
+                </div>
+                <div style="display:flex; gap:6px; align-items:center;">
+                    <button type="button" class="arxbot-config-btn" onclick="abrirArxBotConfig()" title="Configurar ArxBot" style="width:32px; height:32px; border-radius:50%; background:var(--bg-input); border:1px solid var(--border-color); color:var(--text-main); cursor:pointer; display:flex; align-items:center; justify-content:center; font-size:1rem;">⚙️</button>
+                    <button type="button" onclick="cerrarArxBot()" style="width:32px; height:32px; border-radius:50%; background:var(--bg-input); border:1px solid var(--border-color); color:var(--text-main); cursor:pointer; display:flex; align-items:center; justify-content:center; font-size:1.2rem;">×</button>
+                </div>
+            </div>
+
+            <div class="arxbot-messages" id="arxBotMessages" style="flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:10px; min-height:0;"></div>
+
+            <div id="arxBotTyping" style="display:none; padding:0 16px 8px; color:var(--accent); font-size:0.8rem; font-weight:600; flex-shrink:0;">Arxechat está escribiendo...</div>
+
+            <div class="arxbot-input-area" style="background:var(--bg-header); padding:12px 16px; border-top:1px solid var(--border-color); flex-shrink:0;">
+                <div style="display:flex; gap:6px; align-items:center; margin-bottom:8px;">
+                    <select id="arxBotTier" style="flex:1; padding:8px 10px; background:var(--bg-input); border:1px solid var(--border-color); border-radius:8px; color:var(--text-main); font-size:0.8rem; cursor:pointer;">
+                        <option value="1">🔥 Tier 1 — Modelos top</option>
+                        <option value="2">⚡ Tier 2 — Equilibrados</option>
+                        <option value="3">🛡️ Tier 3 — Fallback</option>
+                    </select>
+                    <select id="arxBotEffort" style="flex:1; padding:8px 10px; background:var(--bg-input); border:1px solid var(--border-color); border-radius:8px; color:var(--text-main); font-size:0.8rem; cursor:pointer;">
+                        <option value="low">🐢 Esfuerzo bajo</option>
+                        <option value="medium" selected>⚖️ Esfuerzo medio</option>
+                        <option value="high">🚀 Esfuerzo alto</option>
+                    </select>
+                </div>
+                <div style="display:flex; gap:8px; align-items:center;">
+                    <button type="button" class="attach-btn" onclick="document.getElementById('arxBotFileInput').click()" title="Adjuntar archivo/imagen">+</button>
+                    <input type="file" id="arxBotFileInput" style="display:none;" onchange="arxBotHandleFile(this)">
+                    <input type="text" id="arxBotInput" placeholder="Pregúntale a Arxechat..." autocomplete="off" style="flex:1; padding:12px; background:var(--bg-input); border:1px solid var(--border-color); border-radius:8px; color:var(--text-main); outline:none; font-size:0.95rem;">
+                    <button type="button" class="send-btn" onclick="arxBotEnviar()" style="padding:12px 18px; background:var(--accent); border:none; border-radius:8px; color:white; font-weight:700; cursor:pointer;">Enviar</button>
+                </div>
+                <div id="arxBotWordCount" style="margin-top:6px; font-size:0.7rem; color:var(--text-sub); text-align:right;"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ArxBot Config Modal -->
+    <div class="modal-overlay" id="arxBotConfigModal" style="display:none; z-index:1300;" onclick="if(event.target===this)cerrarArxBotConfig()">
+        <div class="modal-box" style="max-width:400px; width:94%; max-height:85vh; overflow-y:auto;">
+            <div class="aj-cabecera">
+                <h2>Configurar ArxBot</h2>
+                <span class="close-btn" onclick="cerrarArxBotConfig()">&times;</span>
+            </div>
+            <div class="aj-cuerpo" style="padding:16px;">
+                <div class="aj-panel activo" style="display:block;">
+                    <h3 class="aj-titulo">APIs configuradas</h3>
+                    <div id="arxBotApisList" style="margin-bottom:16px;"></div>
+                    <button type="button" class="btn-action" onclick="arxBotAgregarApi()">➕ Añadir API (NVIDIA u OpenRouter)</button>
+
+                    <hr class="aj-sep" style="margin:20px 0;">
+
+                    <h3 class="aj-titulo">Ajustes</h3>
+                    <div class="aj-fila">
+                        <span>Límite de palabras en el chat</span>
+                        <input type="number" id="arxBotMaxWords" min="100" max="50000" value="5000" style="width:100px; padding:8px; background:var(--bg-input); border:1px solid var(--border-color); border-radius:6px; color:var(--text-main);">
+                    </div>
+                    <div class="aj-fila">
+                        <span>Generación de archivos</span>
+                        <label class="aj-interruptor" style="flex-shrink:0;">
+                            <input type="checkbox" id="arxBotFileGen" checked onchange="arxBotGuardarConfig()">
+                        </label>
+                    </div>
+                    <div class="aj-fila">
+                        <span>Reacciones automáticas del bot</span>
+                        <label class="aj-interruptor" style="flex-shrink:0;">
+                            <input type="checkbox" id="arxBotAutoReact" checked onchange="arxBotGuardarConfig()">
+                        </label>
+                    </div>
+
+                    <hr class="aj-sep" style="margin:20px 0;">
+                    <button type="button" class="btn-action btn-danger" onclick="arxBotLimpiarHistorial()">🗑️ Limpiar historial completo</button>
+                </div>
             </div>
         </div>
     </div>
@@ -1528,6 +2029,15 @@ HTML_LAYOUT = """
                 </div>
             </div>
             <div class="contacts-list" id="contactsList"></div>
+
+            <!-- ArxBot — botón en la sidebar (estilo Meta AI WhatsApp) -->
+            <div class="arxbot-btn-wrapper" style="position:absolute; bottom:0; left:0; right:0; padding:12px; border-top:1px solid var(--border-color); background:var(--bg-card); z-index:10;">
+                <button type="button" class="arxbot-btn" onclick="abrirArxBot()" title="ArxBot" aria-label="Abrir ArxBot" style="width:100%; display:flex; align-items:center; gap:12px; padding:12px 16px; background:var(--bg-header); border:1px solid var(--border-color); border-radius:12px; color:var(--text-main); cursor:pointer; font-size:0.95rem; font-weight:500; transition:background 0.2s, border-color 0.2s;">
+                    <span class="arxbot-avatar" style="width:36px; height:36px; border-radius:50%; background:linear-gradient(135deg,#00a884,#00775a); display:flex; align-items:center; justify-content:center; color:white; font-size:1.1rem; flex-shrink:0;">🤖</span>
+                    <span class="arxbot-name" style="flex:1; text-align:left; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Arxechat</span>
+                    <span class="arxbot-badge" id="arxBotBadge" style="display:none; background:var(--accent); color:white; font-size:0.65rem; padding:2px 6px; border-radius:10px; font-weight:700;">Nuevo</span>
+                </button>
+            </div>
         </div>
 
         <div class="chat-area" id="chatArea">
@@ -5135,6 +5645,9 @@ HTML_LAYOUT = """
         document.getElementById('messageInput').addEventListener('keypress', (e) => {
             if (e.key === 'Enter') sendMessage();
         });
+
+    // ===== ARXBOT JS INYECTADO =====
+    """ + ARXBOT_JS + """
     </script>
 </body>
 </html>
@@ -8093,80 +8606,254 @@ env.addEventListener('click',enviar);
 txt.addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();enviar();}});
 </script></body></html>"""
 
-@app.route('/responder')
-def pagina_responder():
-    resp = Response(RESPONDER_HTML, mimetype='text/html')
-    resp.headers['Cache-Control'] = 'no-store'
-    resp.headers['Referrer-Policy'] = 'no-referrer'
-    return resp
+# ============================================================
+# ARXBOT — Socket Handlers (con usuario autenticado)
+# ============================================================
+@socketio.on('arxbot_abrir')
+def arxbot_abrir(data):
+    from flask import request
+    sid = request.sid
+    usuario_id = sid_a_usuario.get(sid)
+    if not usuario_id:
+        return {'ok': False, 'error': 'no autenticado'}
 
-@app.route('/api/responder-notificacion', methods=['POST'])
-def responder_desde_notificacion():
-    payload = request.get_json(silent=True) or {}
-    datos = _leer_token_respuesta(payload.get('token'))
-    if not datos:
-        return jsonify({'ok': False, 'error': 'permiso no válido o caducado'}), 401
-    texto = payload.get('texto')
-    if not isinstance(texto, str) or not texto.strip():
-        return jsonify({'ok': False, 'error': 'mensaje vacío'}), 400
-    texto = html_lib.escape(texto.strip()[:4000], quote=False)
-    usuario_id, chat_id, es_grupo = datos['u'], datos['c'], bool(datos['g'])
+    cfg = arxbot.get_user_config(usuario_id)
+    models = arxbot.get_user_models(usuario_id)
+    history = arxbot.get_full_history(usuario_id, limit=50)
+    word_count = arxbot.get_word_count(usuario_id)
 
-    ahora = time.time()
-    recientes = [t for t in _respuestas_por_usuario.get(usuario_id, []) if ahora - t < 60]
-    if len(recientes) >= 20:
-        return jsonify({'ok': False, 'error': 'demasiados mensajes seguidos'}), 429
-    recientes.append(ahora)
-    _respuestas_por_usuario[usuario_id] = recientes
+    return {
+        'ok': True,
+        'config': {
+            'name': cfg.name,
+            'max_words': cfg.max_words,
+            'file_gen_enabled': cfg.file_gen_enabled,
+        },
+        'models': [asdict(m) for m in models],
+        'history': history,
+        'word_count': word_count,
+        'word_limit': cfg.max_words,
+    }
 
-    conn = get_db()
+
+@socketio.on('arxbot_enviar')
+def arxbot_enviar(data):
+    from flask import request
+    sid = request.sid
+    usuario_id = sid_a_usuario.get(sid)
+    if not usuario_id:
+        return {'ok': False, 'error': 'no autenticado'}
+
+    texto = (data.get('texto') or '').strip()
+    if not texto:
+        return {'ok': False, 'error': 'mensaje vacío'}
+
+    tier = data.get('tier', 1)
+    effort = data.get('effort', 'medium')
+
+    msg_id = arxbot.add_message(usuario_id, 'user', texto)
+    socketio.emit('arxbot_escribiendo', {'msg_id': msg_id}, room=sid)
+
     try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT nombre FROM usuarios WHERE id = %s", (usuario_id,))
-        yo = cursor.fetchone()
-        if not yo:
-            cursor.close()
-            return jsonify({'ok': False, 'error': 'usuario no existe'}), 404
-        nombre_grupo = None
-        if es_grupo:
-            cursor.execute("SELECT g.nombre FROM grupos g JOIN miembros_grupo mg ON mg.grupo_id = g.id WHERE g.id = %s AND mg.usuario_id = %s", (chat_id, usuario_id))
-            fila_g = cursor.fetchone()
-            if not fila_g:
-                cursor.close()
-                return jsonify({'ok': False, 'error': 'ya no estás en ese grupo'}), 403
-            nombre_grupo = fila_g['nombre']
-            clave_chat = chat_id
-        else:
-            cursor.execute("SELECT 1 FROM usuarios WHERE id = %s", (chat_id,))
-            if not cursor.fetchone():
-                cursor.close()
-                return jsonify({'ok': False, 'error': 'ese contacto ya no existe'}), 404
-            clave_chat = "_".join(sorted([usuario_id, chat_id]))
-        # Contestar cuenta como haber leído lo que te habían escrito en ese chat.
-        if es_grupo:
-            _marcar_grupo_leido(cursor, clave_chat, usuario_id)
-            leidos = []
-        else:
-            cursor.execute("""
-                UPDATE mensajes SET leido = 1, visto_en_pantalla = TRUE
-                WHERE clave_chat = %s AND emisor != %s AND (leido = 0 OR visto_en_pantalla = FALSE)
-                RETURNING id, emisor
-            """, (clave_chat, usuario_id))
-            leidos = cursor.fetchall()
-        conn.commit()
-        cursor.close()
-    finally:
-        conn.close()
+        from arxbot import ModelTier, EffortLevel
+        tier_map = {1: ModelTier.TIER_1, 2: ModelTier.TIER_2, 3: ModelTier.TIER_3}
+        effort_map = {'low': EffortLevel.LOW, 'medium': EffortLevel.MEDIUM, 'high': EffortLevel.HIGH}
 
-    for r in leidos:
-        socketio.emit('mensaje_visto', {'mensaje_id': r['id']}, room=r['emisor'])
-    _procesar_mensaje_nuevo({
-        'emisor': usuario_id, 'receptor': chat_id, 'esGrupo': 1 if es_grupo else 0,
-        'texto': texto, 'nombreEmisor': yo['nombre'], 'nombreGrupo': nombre_grupo,
-    })
-    if leidos:
-        socketio.emit('contactos_cargados', _construir_lista_contactos(usuario_id), room=usuario_id)
-    return jsonify({'ok': True})
+        result = arxbot.generate_response(
+            usuario_id,
+            texto,
+            preferred_tier=tier_map.get(tier, ModelTier.TIER_1),
+            preferred_effort=effort_map.get(effort, EffortLevel.MEDIUM)
+        )
+
+        bot_msg_id = arxbot.add_message(
+            usuario_id,
+            'assistant',
+            result['content'],
+            model_info={'model': result['model'], 'provider': result['provider'],
+                       'tier': result['tier'], 'effort': result['effort']}
+        )
+
+        bot_reaction = arxbot.bot_auto_react(usuario_id, msg_id)
+
+        return {
+            'ok': True,
+            'user_msg_id': msg_id,
+            'bot_msg_id': bot_msg_id,
+            'content': result['content'],
+            'model': result['model'],
+            'provider': result['provider'],
+            'tier': result['tier'],
+            'effort': result['effort'],
+            'tokens': result['tokens'],
+            'fallback_used': result.get('fallback_used', False),
+            'bot_reaction': bot_reaction,
+            'word_count': arxbot.get_word_count(usuario_id),
+        }
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+
+
+@socketio.on('arxbot_reaccion')
+def arxbot_reaccion(data):
+    from flask import request
+    sid = request.sid
+    usuario_id = sid_a_usuario.get(sid)
+    if not usuario_id:
+        return {'ok': False, 'error': 'no autenticado'}
+
+    msg_id = data.get('msg_id')
+    emoji = data.get('emoji')
+    add = data.get('add', True)
+
+    if not msg_id or not emoji:
+        return {'ok': False, 'error': 'datos incompletos'}
+
+    if add:
+        ok = arxbot.add_reaction(usuario_id, msg_id, emoji, from_user=True)
+    else:
+        ok = arxbot.remove_reaction(usuario_id, msg_id, emoji)
+
+    reactions = arxbot.get_reactions(usuario_id, msg_id)
+    return {'ok': ok, 'reactions': reactions}
+
+
+@socketio.on('arxbot_config')
+def arxbot_config(data):
+    from flask import request
+    sid = request.sid
+    usuario_id = sid_a_usuario.get(sid)
+    if not usuario_id:
+        return {'ok': False, 'error': 'no autenticado'}
+
+    cfg = arxbot.get_user_config(usuario_id)
+    models = arxbot.get_user_models(usuario_id)
+    status = arxbot.get_user_status(usuario_id)
+
+    return {
+        'ok': True,
+        'config': {
+            'name': cfg.name,
+            'max_words': cfg.max_words,
+            'file_gen_enabled': cfg.file_gen_enabled,
+            'auto_reaction_probability': cfg.auto_reaction_probability,
+        },
+        'models': [asdict(m) for m in models],
+        'status': status,
+    }
+
+
+# ============================================================
+# ARXBOT — REST API (por usuario, autenticación via header/cookie)
+# ============================================================
+@app.route('/api/arxbot/status', methods=['GET'])
+def arxbot_api_status():
+    from flask import request
+    usuario_id = request.headers.get('X-User-ID') or request.cookies.get('user_id')
+    if not usuario_id:
+        return jsonify({'ok': False, 'error': 'no autenticado'}), 401
+
+    status = arxbot.get_user_status(usuario_id)
+    return jsonify({'ok': True, 'status': status})
+
+
+@app.route('/api/arxbot/config', methods=['GET', 'POST'])
+def arxbot_api_config():
+    from flask import request
+    usuario_id = request.headers.get('X-User-ID') or request.cookies.get('user_id')
+    if not usuario_id:
+        return jsonify({'ok': False, 'error': 'no autenticado'}), 401
+
+    if request.method == 'GET':
+        cfg = arxbot.get_user_config(usuario_id)
+        return jsonify({'ok': True, 'config': asdict(cfg)})
+
+    data = request.get_json(silent=True) or {}
+    allowed = ['name', 'max_words', 'file_gen_enabled', 'auto_reaction_probability']
+    updates = {k: v for k, v in data.items() if k in allowed}
+
+    if 'max_words' in updates:
+        updates['max_words'] = max(100, int(updates['max_words']))
+    if 'auto_reaction_probability' in updates:
+        updates['auto_reaction_probability'] = max(0.0, min(1.0, float(updates['auto_reaction_probability'])))
+
+    arxbot.update_user_config(usuario_id, **updates)
+    cfg = arxbot.get_user_config(usuario_id)
+    return jsonify({'ok': True, 'config': asdict(cfg)})
+
+
+@app.route('/api/arxbot/apis', methods=['GET', 'POST', 'DELETE'])
+def arxbot_api_apis():
+    from flask import request
+    usuario_id = request.headers.get('X-User-ID') or request.cookies.get('user_id')
+    if not usuario_id:
+        return jsonify({'ok': False, 'error': 'no autenticado'}), 401
+
+    if request.method == 'GET':
+        apis = arxbot.get_user_apis(usuario_id)
+        return jsonify({'ok': True, 'apis': [asdict(a) for a in apis]})
+
+    elif request.method == 'POST':
+        data = request.get_json(silent=True) or {}
+        name = data.get('name', '').strip()
+        base_url = data.get('base_url', '').strip()
+        api_key = data.get('api_key', '').strip()
+
+        if not name or not base_url or not api_key:
+            return jsonify({'ok': False, 'error': 'nombre, base_url y api_key requeridos'}), 400
+
+        ok = arxbot.add_user_api(usuario_id, name, base_url, api_key)
+        if not ok:
+            return jsonify({'ok': False, 'error': 'máximo 3 APIs por proveedor'}), 400
+
+        apis = arxbot.get_user_apis(usuario_id)
+        return jsonify({'ok': True, 'apis': [asdict(a) for a in apis]})
+
+    elif request.method == 'DELETE':
+        data = request.get_json(silent=True) or {}
+        api_id = data.get('id')
+        if not api_id:
+            return jsonify({'ok': False, 'error': 'id requerido'}), 400
+
+        ok = arxbot.remove_user_api(usuario_id, int(api_id))
+        if not ok:
+            return jsonify({'ok': False, 'error': 'API no encontrada'}), 404
+
+        apis = arxbot.get_user_apis(usuario_id)
+        return jsonify({'ok': True, 'apis': [asdict(a) for a in apis]})
+
+
+@app.route('/api/arxbot/history', methods=['GET', 'DELETE'])
+def arxbot_api_history():
+    from flask import request
+    usuario_id = request.headers.get('X-User-ID') or request.cookies.get('user_id')
+    if not usuario_id:
+        return jsonify({'ok': False, 'error': 'no autenticado'}), 401
+
+    if request.method == 'GET':
+        limit = int(request.args.get('limit', 100))
+        history = arxbot.get_full_history(usuario_id, limit=limit)
+        return jsonify({'ok': True, 'history': history, 'word_count': arxbot.get_word_count(usuario_id)})
+
+    elif request.method == 'DELETE':
+        arxbot.clear_history(usuario_id)
+        return jsonify({'ok': True})
+
+
+@app.route('/api/arxbot/reactions', methods=['GET'])
+def arxbot_api_reactions():
+    from flask import request
+    usuario_id = request.headers.get('X-User-ID') or request.cookies.get('user_id')
+    if not usuario_id:
+        return jsonify({'ok': False, 'error': 'no autenticado'}), 401
+
+    msg_id = request.args.get('msg_id')
+    if not msg_id:
+        return jsonify({'ok': False, 'error': 'msg_id requerido'}), 400
+
+    reactions = arxbot.get_reactions(usuario_id, msg_id)
+    return jsonify({'ok': True, 'reactions': reactions})
+
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
