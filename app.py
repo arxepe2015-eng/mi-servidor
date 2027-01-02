@@ -439,6 +439,18 @@ def _init_db_una_vez():
         )
     ''')
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_archivos_hash ON archivos (hash, nombre)")
+    # Fotos de perfil, fondos de chat y fotos de grupo: también como bytes (antes eran texto base64 dentro de cada fila).
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS imagenes_perfil (
+            id SERIAL PRIMARY KEY,
+            mime TEXT NOT NULL,
+            datos BYTEA NOT NULL,
+            hash TEXT,
+            tamano INTEGER,
+            fecha TIMESTAMP DEFAULT (NOW() AT TIME ZONE 'utc')
+        )
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_imagenes_perfil_hash ON imagenes_perfil (hash)")
     cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS archivo_id INTEGER")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_mensajes_archivo ON mensajes (archivo_id) WHERE archivo_id IS NOT NULL")
     cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS sticker_id INTEGER")
@@ -5372,13 +5384,13 @@ def icono_chat(tipo, id_, firma):
     conn.close()
     foto = fila['foto'] if fila else None
     cabeceras = {'Cache-Control': 'public, max-age=86400'}
-    if not foto or not str(foto).startswith('data:image') or ',' not in foto:
+    if not foto:
         return Response(ARXECHAT_LOGO_BYTES, mimetype='image/png', headers=cabeceras)
     clave = hashlib.sha1(foto.encode('utf-8')).hexdigest()
     if clave in _cache_iconos:
         return Response(_cache_iconos[clave], mimetype='image/png', headers=cabeceras)
     try:
-        crudo = base64.b64decode(foto.split(',', 1)[1])
+        img_mime, crudo = _bytes_imagen_perfil(foto)
     except Exception:
         return Response(ARXECHAT_LOGO_BYTES, mimetype='image/png', headers=cabeceras)
     try:
@@ -5409,7 +5421,7 @@ def icono_chat(tipo, id_, firma):
     except Exception as e:
         # Sin Pillow (o imagen rara): se manda la foto tal cual, sin logo en la esquina.
         # El service worker la compone (círculo + logo) en el dispositivo, sin necesitar Pillow.
-        mime = foto.split(';', 1)[0][5:] or 'image/png'
+        mime = img_mime or 'image/png'
         cabeceras['X-Icono'] = 'crudo'
         cabeceras['Access-Control-Expose-Headers'] = 'X-Icono'
         return Response(crudo, mimetype=mime, headers=cabeceras)
@@ -6039,7 +6051,7 @@ def registrar(data):
     nuevo_id = str(random.randint(10000000, 99999999))
     cursor.execute(
         "INSERT INTO usuarios (id, nombre, nombre_clave, pass, foto, fondoChat, tema, brilloFondo, color_sent, color_recv) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-        (nuevo_id, nombre, clave, data['pass'], data.get('foto'), None, 'dark', 100, 'default', 'default')
+        (nuevo_id, nombre, clave, data['pass'], _imagen_a_ref(cursor, data.get('foto')), None, 'dark', 100, 'default', 'default')
     )
     conn.commit()
     
@@ -6147,8 +6159,8 @@ def actualizar_perfil(data):
                 return
             nueva_clave = pedida
     nueva_pass = data['pass'] if data['pass'] else row['pass']
-    nueva_foto = data['foto']
-    nuevo_fondo = data.get('fondoChat')
+    nueva_foto = _imagen_a_ref(cursor, data.get('foto'))
+    nuevo_fondo = _imagen_a_ref(cursor, data.get('fondoChat'))
     nuevo_tema = data.get('tema', 'dark')
     nuevo_brillo = data.get('brilloFondo', 100)
     nuevo_color_sent = data.get('color_sent', 'default')
@@ -6163,8 +6175,7 @@ def actualizar_perfil(data):
     for _tipo in ('foto', 'fondo'):
         if (_tipo + 'Original') in data:
             _o = data[_tipo + 'Original']
-            if _o is not None and (not isinstance(_o, str) or not _o.startswith('data:image/') or len(_o) > 4_000_000):
-                _o = None
+            _o = _imagen_a_ref(cursor, _o) if _o is not None and (not isinstance(_o, str) or len(_o) <= 8_000_000) else None
             cursor.execute("UPDATE usuarios SET " + _tipo + "_original = %s WHERE id = %s", (_o, data['id']))
         if (_tipo + 'Aspecto') in data:
             _a = data[_tipo + 'Aspecto']
@@ -6208,7 +6219,7 @@ def crear_grupo(data):
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("INSERT INTO grupos (id, nombre, foto, creador_id) VALUES (%s, %s, %s, %s)",
-                   (grupo_id, nombre, foto, creador_id))
+                   (grupo_id, nombre, _imagen_a_ref(cursor, foto), creador_id))
     
     for m_id in miembros:
         cursor.execute("SELECT id FROM usuarios WHERE id = %s", (m_id,))
@@ -6268,6 +6279,7 @@ def actualizar_grupo(data):
         emit('grupo_actualizado', {'exito': False, 'mensaje': 'Solo el creador del grupo puede cambiar el nombre o la foto.'})
         return
 
+    foto = _imagen_a_ref(cursor, foto)
     if foto:
         cursor.execute("UPDATE grupos SET nombre = %s, foto = %s WHERE id = %s", (nombre, foto, grupo_id))
     else:
@@ -7172,7 +7184,7 @@ def _procesar_mensaje_nuevo(data):
         push_icon_cursor.close()
         push_icon_conn.close()
         foto_icono = fila_foto['foto'] if fila_foto else None
-        if foto_icono and str(foto_icono).startswith('data:image'):
+        if foto_icono and str(foto_icono).startswith(('data:image', '/perfil/')):
             push_icon = _url_icono_chat(tipo_icono, id_icono, foto_icono)
     except Exception as e:
         print('Aviso: no se pudo preparar el icono de la notificación:', e)
@@ -7448,6 +7460,142 @@ def servir_archivo(ref):
         ascii_nom = re.sub(r'[^A-Za-z0-9._-]', '_', nom)[:100] or 'archivo'
         resp.headers['Content-Disposition'] = "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (ascii_nom, urllib.parse.quote(nom))
     return resp
+
+PERFIL_URL_RE = re.compile(r'^/perfil/(\d+)\.([0-9a-f]{16})$')
+PERFIL_B64_RE = re.compile(r'^data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$', re.S)
+MAX_IMAGEN_PERFIL = 6 * 1024 * 1024
+
+def _firma_perfil(iid):
+    return hmac.new(_secreto_tokens(), ('perfil:%d' % int(iid)).encode('ascii'), hashlib.sha256).hexdigest()[:16]
+
+def _url_perfil(iid):
+    return '/perfil/%d.%s' % (iid, _firma_perfil(iid))
+
+def _imagen_a_ref(cursor, valor):
+    """Foto/fondo que llega del cliente: si viene en base64 se guarda como bytes y se devuelve su dirección firmada
+    (/perfil/ID.FIRMA); si ya es una dirección válida se deja igual; cualquier otra cosa se descarta (None)."""
+    if not valor or not isinstance(valor, str):
+        return None
+    m = PERFIL_URL_RE.match(valor)
+    if m:
+        return valor if hmac.compare_digest(m.group(2), _firma_perfil(int(m.group(1)))) else None
+    m = PERFIL_B64_RE.match(valor)
+    if not m:
+        return None
+    try:
+        datos = base64.b64decode(re.sub(r'\s+', '', m.group(2)))
+    except Exception:
+        return None
+    if not datos or len(datos) > MAX_IMAGEN_PERFIL:
+        return None
+    mime = _mime_de_cabecera(datos) or (m.group(1) if m.group(1) in MIMES_IMAGEN else None)
+    if not mime:
+        return None
+    h = hashlib.md5(datos).hexdigest()
+    cursor.execute("SELECT id FROM imagenes_perfil WHERE hash = %s AND tamano = %s LIMIT 1", (h, len(datos)))
+    r = cursor.fetchone()
+    if r:
+        return _url_perfil(r['id'])
+    cursor.execute("INSERT INTO imagenes_perfil (mime, datos, hash, tamano) VALUES (%s, %s, %s, %s) RETURNING id",
+                   (mime, psycopg2.Binary(datos), h, len(datos)))
+    return _url_perfil(cursor.fetchone()['id'])
+
+def _bytes_imagen_perfil(valor):
+    """(mime, bytes) de una foto guardada como base64 (antigua) o como /perfil/ID.FIRMA; None si no se puede."""
+    if not valor or not isinstance(valor, str):
+        return None
+    m = PERFIL_URL_RE.match(valor)
+    if m:
+        iid = int(m.group(1))
+        conn = get_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT mime, datos FROM imagenes_perfil WHERE id = %s", (iid,))
+            r = cursor.fetchone()
+            cursor.close()
+        finally:
+            conn.close()
+        return (r['mime'], bytes(r['datos'])) if r else None
+    m = PERFIL_B64_RE.match(valor)
+    if m:
+        try:
+            return (m.group(1), base64.b64decode(re.sub(r'\s+', '', m.group(2))))
+        except Exception:
+            return None
+    return None
+
+@app.route('/perfil/<ref>')
+def servir_imagen_perfil(ref):
+    try:
+        iid_s, firma = ref.split('.', 1)
+        iid = int(iid_s)
+    except Exception:
+        return ('', 404)
+    if not hmac.compare_digest(firma[:16], _firma_perfil(iid)):
+        return ('', 404)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT mime, datos FROM imagenes_perfil WHERE id = %s", (iid,))
+        r = cursor.fetchone()
+        cursor.close()
+    finally:
+        conn.close()
+    if not r:
+        return ('', 404)
+    resp = Response(bytes(r['datos']), mimetype=r['mime'])
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+    return resp
+
+def _migrar_perfiles_a_binario():
+    """Una sola vez: fotos de perfil, fondos, imágenes originales y fotos de grupo guardadas como base64 pasan a bytes."""
+    try:
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 FROM migraciones WHERE nombre = 'perfiles_bytea_v1'")
+        if cursor.fetchone():
+            cursor.close(); conn.close()
+            return
+        cursor.close(); conn.close()
+        total = 0
+        for tabla, columnas in (('usuarios', ('foto', 'fondochat', 'foto_original', 'fondo_original')), ('grupos', ('foto',))):
+            for col in columnas:
+                ultimo = ''
+                fallos = 0
+                while True:
+                  conn = get_db()
+                  try:
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT id, " + col + " AS v FROM " + tabla + " WHERE id > %s AND " + col + " LIKE 'data:image/%%' ORDER BY id LIMIT 4", (ultimo,))
+                    filas = cursor.fetchall()
+                    if not filas:
+                        cursor.close(); conn.close()
+                        break
+                    for f in filas:
+                        ultimo = f['id']
+                        ref = _imagen_a_ref(cursor, f['v'])
+                        if ref:
+                            cursor.execute("UPDATE " + tabla + " SET " + col + " = %s WHERE id = %s", (ref, f['id']))
+                            total += 1
+                        else:
+                            print('Imagen de perfil no convertida:', tabla, col, f['id'])
+                    conn.commit(); cursor.close(); conn.close()
+                    fallos = 0
+                    time.sleep(0.2)
+                  except (psycopg2.errors.DeadlockDetected, psycopg2.errors.LockNotAvailable, psycopg2.errors.SerializationFailure):
+                    fallos += 1
+                    try: conn.close()
+                    except Exception: pass
+                    if fallos > 8: raise
+                    time.sleep(3 * fallos)
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute("INSERT INTO migraciones (nombre) VALUES ('perfiles_bytea_v1') ON CONFLICT DO NOTHING")
+        conn.commit(); cursor.close(); conn.close()
+        print('Migración de fotos de perfil a binario terminada:', total, 'imágenes')
+    except Exception as e:
+        print('Migración de fotos de perfil falló (se reintentará al reiniciar):', repr(e))
 
 IMG_B64_RE = re.compile(r'^<img ([^>]*?)src="data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)"([^>]*)>$', re.S)
 FILE_B64_RE = re.compile(r'^(📁 <a )href="data:([^;,"]*)(?:;[^,"]*)?;base64,([A-Za-z0-9+/=]+)"( download="([^"]*)"[^>]*>.*)$', re.S)
@@ -7851,6 +7999,7 @@ def _migrar_stickers_a_referencias():
 def _migraciones_en_orden():
     _migrar_stickers_a_referencias()
     _migrar_archivos_a_binario()
+    _migrar_perfiles_a_binario()
     try:
         conn = get_db()
         cursor = conn.cursor()
