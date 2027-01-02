@@ -767,6 +767,18 @@ def _autorizado(data, sid):
     uid = (data or {}).get('usuario_id')
     return uid if uid and _ctx['sid_a_usuario'].get(sid) == uid else None
 
+def _seguro(fn):
+    """Si un evento falla, la persona recibe un mensaje en vez de quedarse esperando para siempre."""
+    import functools, traceback
+    @functools.wraps(fn)
+    def envoltura(*args, **kw):
+        try:
+            return fn(*args, **kw)
+        except Exception as e:
+            traceback.print_exc()
+            return {'ok': False, 'mensaje': 'Error en el servidor de ArxBot: %s' % repr(e)[:200]}
+    return envoltura
+
 def _registrar_eventos(socketio):
     from flask import request
 
@@ -860,11 +872,11 @@ def _registrar_eventos(socketio):
             conn.close()
         return {'ok': True, 'estado': estado(uid)}
 
-    socketio.on_event('arxbot_estado', ev_estado)
-    socketio.on_event('arxbot_agregar_api', ev_agregar)
-    socketio.on_event('arxbot_quitar_api', ev_quitar)
-    socketio.on_event('arxbot_reprobar_api', ev_reprobar)
-    socketio.on_event('arxbot_config', ev_config)
+    socketio.on_event('arxbot_estado', _seguro(ev_estado))
+    socketio.on_event('arxbot_agregar_api', _seguro(ev_agregar))
+    socketio.on_event('arxbot_quitar_api', _seguro(ev_quitar))
+    socketio.on_event('arxbot_reprobar_api', _seguro(ev_reprobar))
+    socketio.on_event('arxbot_config', _seguro(ev_config))
 
 
 def servir_logo():

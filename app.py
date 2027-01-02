@@ -18,10 +18,12 @@ from psycopg2.pool import ThreadedConnectionPool
 from flask import Flask, render_template_string, jsonify, Response, request
 from flask_socketio import SocketIO, emit, rooms
 from pywebpush import webpush, WebPushException
+arxbot_error = None
 try:
     import arxbot_chat as arxbot   # el chatbot vive en su propio archivo (arxbot_chat.py)
 except Exception as _e_arxbot:
     arxbot = None
+    arxbot_error = repr(_e_arxbot)[:200]
     print('ArxBot no está disponible:', repr(_e_arxbot), flush=True)
 
 app = Flask(__name__)
@@ -3605,10 +3607,19 @@ HTML_LAYOUT = """
             seleccionarContacto(ARXBOT_CONTACTO);
             arxbotCargarEstado();
         }
+        function arxbotMostrarError(texto) {
+            const cont = document.getElementById('arxbotApis');
+            if (cont && !arxbotEstado) cont.innerHTML = '<span class="aj-sub">' + escHtmlCompartir(texto) + ' <a href="#" onclick="arxbotCargarEstado(); return false;">Reintentar</a></span>';
+        }
         function arxbotCargarEstado() {
-            if (!miUsuario || !socket.connected) return;
+            if (!miUsuario) return;
+            if (!socket.connected) { arxbotMostrarError('Sin conexión con el servidor.'); return; }
+            let respondido = false;
+            setTimeout(() => { if (!respondido) arxbotMostrarError('El servidor no responde. Puede que ArxBot no esté activo todavía (el servidor se está reiniciando).'); }, 8000);
             socket.emit('arxbot_estado', { usuario_id: miUsuario.id }, (r) => {
+                respondido = true;
                 if (r && r.ok) { arxbotEstado = r.estado; if (!arxbotEstadoInicial) { arxbotEstadoInicial = true; arxbotSinLeer = r.estado.sin_leer || 0; } arxbotPintar(); }
+                else arxbotMostrarError((r && r.mensaje) || 'No se pudo cargar ArxBot.');
             });
         }
         let arxbotEstadoInicial = false;
@@ -8497,11 +8508,18 @@ def responder_desde_notificacion():
         socketio.emit('contactos_cargados', _construir_lista_contactos(usuario_id), room=usuario_id)
     return jsonify({'ok': True})
 
+def _arxbot_no_disponible(*_a, **_k):
+    return {'ok': False, 'mensaje': 'ArxBot no está activo en el servidor: %s' % (arxbot_error or 'no se pudo iniciar')}
+
 if DATABASE_URL and arxbot is not None:
     try:
         arxbot.iniciar(socketio, get_db, sid_a_usuario, _registrar_archivo, _url_archivo, poner_reaccion, app)
     except Exception as e:
         print('ArxBot no se pudo iniciar:', repr(e), flush=True)
+        arxbot_error = repr(e)[:200]
+if arxbot_error:
+    for _ev in ('arxbot_estado', 'arxbot_agregar_api', 'arxbot_quitar_api', 'arxbot_reprobar_api', 'arxbot_config'):
+        socketio.on_event(_ev, _arxbot_no_disponible)
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
