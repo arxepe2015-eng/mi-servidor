@@ -19,7 +19,7 @@ from flask import Flask, render_template_string, jsonify, Response, request
 from flask_socketio import SocketIO, emit, rooms
 from pywebpush import webpush, WebPushException
 try:
-    import arxbot   # el chatbot vive en su propio archivo (arxbot.py)
+    import arxbot_chat as arxbot   # el chatbot vive en su propio archivo (arxbot_chat.py)
 except Exception as _e_arxbot:
     arxbot = None
     print('ArxBot no está disponible:', repr(_e_arxbot), flush=True)
