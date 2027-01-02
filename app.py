@@ -1617,11 +1617,10 @@ HTML_LAYOUT = """
                                     <button type="button" data-v="medio" onclick="arxbotConfig({esfuerzo:'medio'})">Medio</button>
                                     <button type="button" data-v="alto" onclick="arxbotConfig({esfuerzo:'alto'})">Alto</button>
                                 </span>
-                                <span>Modelo</span>
+                                <span>Servicio</span>
                                 <span class="arxbot-grupo" id="arxbotNiveles">
-                                    <button type="button" data-n="1" onclick="arxbotConfig({nivel:1})">1</button>
-                                    <button type="button" data-n="2" onclick="arxbotConfig({nivel:2})">2</button>
-                                    <button type="button" data-n="3" onclick="arxbotConfig({nivel:3})">3</button>
+                                    <button type="button" data-p="nvidia" onclick="arxbotConfig({proveedor:'nvidia'})">NVIDIA</button>
+                                    <button type="button" data-p="openrouter" onclick="arxbotConfig({proveedor:'openrouter'})">OpenRouter</button>
                                 </span>
                                 <span id="arxbotInfo" style="flex:1 1 100%;"></span>
                             </div>
@@ -3640,20 +3639,23 @@ HTML_LAYOUT = """
             if (!est) return;
             document.querySelectorAll('#arxbotEsfuerzo button').forEach(b => b.classList.toggle('activo', b.dataset.v === est.esfuerzo));
             document.querySelectorAll('#arxbotNiveles button').forEach(b => {
-                const n = Number(b.dataset.n);
-                const niv = est.niveles.find(x => x.nivel === n) || {};
-                b.classList.toggle('activo', n === est.nivel);
-                b.classList.toggle('gris', !niv.disponible);
-                b.textContent = niv.disponible ? String(n) : (String(n) + (niv.motivo === 'agotado' ? ' · agotado' : ' · sin modelos'));
-                b.title = niv.disponible ? ('Modelo ' + n + ': ' + niv.modelos + ' modelos') : (niv.motivo === 'agotado' ? 'Uso limitado: cuota agotada, vuelve mañana' : 'Sin modelos: añade una API en Ajustes → ArxBot');
+                const p = est.proveedores.find(x => x.id === b.dataset.p) || {};
+                const nombre = p.nombre || b.dataset.p;
+                b.classList.toggle('activo', b.dataset.p === est.proveedor);
+                b.classList.toggle('gris', !p.disponible);
+                b.textContent = p.disponible ? nombre : (nombre + (p.motivo === 'agotado' ? ' · agotado' : ' · sin modelos'));
+                b.title = p.disponible ? (nombre + ': ' + p.modelos + ' modelos gratis. Se usan uno tras otro; cuando se acaban, pasa al otro servicio.') : (p.motivo === 'agotado' ? 'Uso limitado: cuota agotada, vuelve mañana' : 'Sin modelos: añade una API en Ajustes → ArxBot');
+            });
+            document.querySelectorAll('#arxbotEsfuerzo button').forEach(b => {
+                b.title = 'Cuánto debe pensar y escribir ArxBot. En modelos con razonamiento (OpenRouter) se ajusta el esfuerzo del propio modelo; en los demás cambia la extensión de la respuesta y las instrucciones.';
             });
             const info = document.getElementById('arxbotInfo');
             if (info) {
-                const actual = est.niveles.find(x => x.nivel === est.nivel) || {};
+                const actual = est.proveedores.find(x => x.id === est.proveedor) || {};
                 let t = 'Memoria: ' + est.palabras_usadas + ' / ' + est.limite_palabras + ' palabras';
                 if (!est.apis.some(a => a.estado === 'ok')) t = 'Aún no hay ninguna API funcionando. Añádela en Ajustes → ArxBot.';
-                else if (!est.niveles.some(x => x.disponible)) t = 'Uso limitado: cuota agotada, vuelve mañana. · ' + t;
-                else if (!actual.disponible) t = 'El modelo ' + est.nivel + ' está en uso limitado (cuota agotada): se usará el siguiente. · ' + t;
+                else if (!est.proveedores.some(x => x.disponible)) t = 'Uso limitado: cuota agotada, vuelve mañana. · ' + t;
+                else if (!actual.disponible) t = (actual.nombre || 'Este servicio') + ' está agotado: se usa el otro servicio. · ' + t;
                 if (est.ultimo_modelo) t += ' · Último: ' + est.ultimo_modelo;
                 info.textContent = t;
             }

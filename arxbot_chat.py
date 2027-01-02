@@ -140,6 +140,7 @@ def crear_tablas():
         cur.execute('''CREATE TABLE IF NOT EXISTS arxbotia_config (
             usuario_id TEXT PRIMARY KEY, esfuerzo TEXT DEFAULT 'medio', nivel INTEGER DEFAULT 1,
             limite_palabras INTEGER DEFAULT 5000)''')
+        cur.execute("ALTER TABLE arxbotia_config ADD COLUMN IF NOT EXISTS proveedor TEXT DEFAULT 'nvidia'")
         conn.commit()
         cur.close()
     finally:
@@ -367,12 +368,12 @@ def recalcular_niveles(uid):
 # Estado que ve la persona
 # ----------------------------------------------------------------------------------------------------------------
 def _config(cur, uid):
-    cur.execute("SELECT esfuerzo, nivel, limite_palabras FROM arxbotia_config WHERE usuario_id = %s", (uid,))
+    cur.execute("SELECT esfuerzo, proveedor, limite_palabras FROM arxbotia_config WHERE usuario_id = %s", (uid,))
     f = cur.fetchone()
     if not f:
-        return {'esfuerzo': 'medio', 'nivel': 1, 'limite_palabras': LIMITE_PALABRAS_DEFECTO}
+        return {'esfuerzo': 'medio', 'proveedor': 'nvidia', 'limite_palabras': LIMITE_PALABRAS_DEFECTO}
     return {'esfuerzo': f['esfuerzo'] if f['esfuerzo'] in ESFUERZOS else 'medio',
-            'nivel': f['nivel'] if f['nivel'] in (1, 2, 3) else 1,
+            'proveedor': f['proveedor'] if f['proveedor'] in PROVEEDORES else 'nvidia',
             'limite_palabras': f['limite_palabras'] or LIMITE_PALABRAS_DEFECTO}
 
 def _mensajes_memoria(cur, uid):
@@ -412,19 +413,14 @@ def estado(uid):
         lista_apis.append({'id': a['id'], 'proveedor': a['proveedor'], 'nombre': PROVEEDORES.get(a['proveedor'], {}).get('nombre', a['proveedor']),
                            'sufijo': a['sufijo'], 'estado': a['estado'], 'detalle': a['detalle'] or '',
                            'modelos_ok': len([m for m in ms if m['funciona']]), 'modelos_total': len(ms)})
-    niveles = []
-    for n in range(1, NIVELES + 1):
-        ms = [m for m in modelos if m['nivel'] == n]
+    proveedores = []
+    for pid, pinfo in PROVEEDORES.items():
+        ms = [m for m in modelos if m['funciona'] and m['api_id'] in {x['id'] for x in apis if x['proveedor'] == pid and x['estado'] == 'ok'}]
         libres = [m for m in ms if not m['agotado_hasta'] or m['agotado_hasta'] <= ahora]
-        if not ms:
-            motivo = 'sin_modelos'
-        elif not libres:
-            motivo = 'agotado'
-        else:
-            motivo = ''
+        motivo = 'sin_modelos' if not ms else ('' if libres else 'agotado')
         proximo = min((m['agotado_hasta'] for m in ms if m['agotado_hasta']), default=None) if ms and not libres else None
-        niveles.append({'nivel': n, 'modelos': len(ms), 'disponible': bool(libres), 'motivo': motivo, 'hasta': _iso(proximo)})
-    return {'apis': lista_apis, 'niveles': niveles, 'esfuerzo': cfg['esfuerzo'], 'nivel': cfg['nivel'],
+        proveedores.append({'id': pid, 'nombre': pinfo['nombre'], 'modelos': len(ms), 'disponible': bool(libres), 'motivo': motivo, 'hasta': _iso(proximo)})
+    return {'apis': lista_apis, 'proveedores': proveedores, 'esfuerzo': cfg['esfuerzo'], 'proveedor': cfg['proveedor'],
             'limite_palabras': cfg['limite_palabras'], 'palabras_usadas': usadas,
             'ocupado': (uid in _ocupados), 'sin_leer': sin_leer, 'ultimo_modelo': _ultimo_modelo.get(uid, ''),
             'max_apis': MAX_APIS_POR_PROVEEDOR}
@@ -478,17 +474,17 @@ def _construir_mensajes(uid, esfuerzo):
         msgs.pop(0)
     return [{'role': 'system', 'content': _prompt_sistema(esfuerzo)}] + msgs
 
-def _candidatos_para(uid, nivel_inicial):
-    """Modelos por orden de uso: primero los del nivel elegido, luego los de los niveles siguientes (2 -> 3).
-    Se saltan los agotados. Cada elemento: dict con api_id, proveedor, clave, modelo, nivel, razonamiento."""
+def _candidatos_para(uid, proveedor):
+    """Modelos por orden de uso: primero todos los del servicio elegido (del más grande al más pequeño) y, cuando
+    se acaban, los del otro servicio. Se saltan los agotados. Cada elemento: api_id, proveedor, clave, modelo, razonamiento."""
     conn = _db()
     try:
         cur = conn.cursor()
-        cur.execute("""SELECT m.api_id, m.modelo, m.nivel, m.razonamiento, m.tam, a.proveedor, a.clave
+        cur.execute("""SELECT m.api_id, m.modelo, m.razonamiento, m.tam, a.proveedor, a.clave
                        FROM arxbotia_modelos m JOIN arxbotia_apis a ON a.id = m.api_id
-                       WHERE a.usuario_id = %s AND a.estado = 'ok' AND m.funciona AND m.gratis AND m.nivel IS NOT NULL
-                         AND m.nivel >= %s AND (m.agotado_hasta IS NULL OR m.agotado_hasta <= %s)
-                       ORDER BY m.nivel, m.tam DESC, m.api_id""", (uid, nivel_inicial, _ahora()))
+                       WHERE a.usuario_id = %s AND a.estado = 'ok' AND m.funciona AND m.gratis
+                         AND (m.agotado_hasta IS NULL OR m.agotado_hasta <= %s)
+                       ORDER BY (a.proveedor = %s) DESC, a.proveedor, m.tam DESC, m.api_id""", (uid, _ahora(), proveedor))
         filas = cur.fetchall()
         cur.close()
     finally:
@@ -569,12 +565,12 @@ def generar_respuesta(uid):
     probados = set()
     hubo_cuota = False
     for _ in range(40):
-        cands = [c for c in _candidatos_para(uid, cfg['nivel']) if (c['api_id'], c['modelo']) not in probados]
+        cands = [c for c in _candidatos_para(uid, cfg['proveedor']) if (c['api_id'], c['modelo']) not in probados]
         if not cands:
             break
         c = cands[0]
         probados.add((c['api_id'], c['modelo']))
-        _ctx['socketio'].emit('arxbot_pensando', {'activo': True, 'modelo': '%s · %s' % (PROVEEDORES[c['proveedor']]['nombre'], c['modelo']), 'nivel': c['nivel']}, room=uid)
+        _ctx['socketio'].emit('arxbot_pensando', {'activo': True, 'modelo': '%s · %s' % (PROVEEDORES[c['proveedor']]['nombre'], c['modelo'])}, room=uid)
         texto, motivo = _llamar_modelo(c, msgs, cfg['esfuerzo'])
         if texto:
             _ultimo_modelo[uid] = '%s · %s' % (PROVEEDORES[c['proveedor']]['nombre'], c['modelo'])
@@ -587,7 +583,7 @@ def generar_respuesta(uid):
         try:
             cur = conn.cursor()
             cur.execute("""SELECT 1 FROM arxbotia_modelos m JOIN arxbotia_apis a ON a.id = m.api_id
-                           WHERE a.usuario_id = %s AND a.estado = 'ok' AND m.funciona AND m.gratis AND m.nivel IS NOT NULL LIMIT 1""", (uid,))
+                           WHERE a.usuario_id = %s AND a.estado = 'ok' AND m.funciona AND m.gratis LIMIT 1""", (uid,))
             hubo_cuota = cur.fetchone() is not None
             cur.close()
         finally:
@@ -738,7 +734,7 @@ def mensaje_de_usuario(data, sid):
 def _responder(uid, id_mensaje_usuario):
     try:
         avisar(uid)
-        _ctx['socketio'].emit('arxbot_pensando', {'activo': True, 'modelo': '', 'nivel': 0}, room=uid)
+        _ctx['socketio'].emit('arxbot_pensando', {'activo': True, 'modelo': ''}, room=uid)
         texto, info = generar_respuesta(uid)
         if texto:
             publicar_respuesta(uid, texto, id_mensaje_usuario)
@@ -859,13 +855,13 @@ def _registrar_eventos(socketio):
             cfg = _config(cur, uid)
             if data.get('esfuerzo') in ESFUERZOS:
                 cfg['esfuerzo'] = data['esfuerzo']
-            if data.get('nivel') in (1, 2, 3):
-                cfg['nivel'] = data['nivel']
+            if data.get('proveedor') in PROVEEDORES:
+                cfg['proveedor'] = data['proveedor']
             if isinstance(data.get('limite_palabras'), int) and not isinstance(data.get('limite_palabras'), bool):
                 cfg['limite_palabras'] = max(LIMITE_PALABRAS_MIN, min(LIMITE_PALABRAS_MAX, data['limite_palabras']))
-            cur.execute("""INSERT INTO arxbotia_config (usuario_id, esfuerzo, nivel, limite_palabras) VALUES (%s, %s, %s, %s)
-                           ON CONFLICT (usuario_id) DO UPDATE SET esfuerzo = EXCLUDED.esfuerzo, nivel = EXCLUDED.nivel, limite_palabras = EXCLUDED.limite_palabras""",
-                        (uid, cfg['esfuerzo'], cfg['nivel'], cfg['limite_palabras']))
+            cur.execute("""INSERT INTO arxbotia_config (usuario_id, esfuerzo, proveedor, limite_palabras) VALUES (%s, %s, %s, %s)
+                           ON CONFLICT (usuario_id) DO UPDATE SET esfuerzo = EXCLUDED.esfuerzo, proveedor = EXCLUDED.proveedor, limite_palabras = EXCLUDED.limite_palabras""",
+                        (uid, cfg['esfuerzo'], cfg['proveedor'], cfg['limite_palabras']))
             conn.commit()
             cur.close()
         finally:
@@ -876,7 +872,7 @@ def _registrar_eventos(socketio):
     socketio.on_event('arxbot_agregar_api', _seguro(ev_agregar))
     socketio.on_event('arxbot_quitar_api', _seguro(ev_quitar))
     socketio.on_event('arxbot_reprobar_api', _seguro(ev_reprobar))
-    socketio.on_event('arxbotia_config', _seguro(ev_config))
+    socketio.on_event('arxbot_config', _seguro(ev_config))
 
 
 def servir_logo():
