@@ -459,7 +459,7 @@ def _init_db_una_vez():
     ''')
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_imagenes_perfil_hash ON imagenes_perfil (hash)")
     cursor.execute('''
-        CREATE TABLE IF NOT EXISTS reacciones (
+        CREATE TABLE IF NOT EXISTS reacciones_msg (
             mensaje_id INTEGER NOT NULL,
             usuario_id TEXT NOT NULL,
             emoji TEXT NOT NULL,
@@ -7084,7 +7084,7 @@ def eliminar_mensaje(data):
             return
 
         _borrar_mensajes(cursor, "id = %s AND emisor = %s", (mensaje_id, msg['emisor']))
-        cursor.execute("DELETE FROM reacciones WHERE mensaje_id = %s", (mensaje_id,))
+        cursor.execute("DELETE FROM reacciones_msg WHERE mensaje_id = %s", (mensaje_id,))
         conn.commit()
 
         aviso = {'mensaje_id': msg['id'], 'clave_chat': msg['clave_chat']}
@@ -7159,10 +7159,17 @@ def _adjuntar_reacciones(cursor, historial):
     ids = [m['id'] for m in historial if m.get('id') is not None]
     if not ids:
         return
-    cursor.execute("SELECT mensaje_id, usuario_id, emoji FROM reacciones WHERE mensaje_id = ANY(%s) ORDER BY fecha", (ids,))
     por_mensaje = {}
-    for r in cursor.fetchall():
-        por_mensaje.setdefault(r['mensaje_id'], []).append({'u': r['usuario_id'], 'e': r['emoji']})
+    try:
+        cursor.execute("SELECT mensaje_id, usuario_id, emoji FROM reacciones_msg WHERE mensaje_id = ANY(%s) ORDER BY fecha", (ids,))
+        for r in cursor.fetchall():
+            por_mensaje.setdefault(r['mensaje_id'], []).append({'u': r['usuario_id'], 'e': r['emoji']})
+    except Exception as e:
+        print('Reacciones no disponibles:', repr(e), flush=True)
+        try:
+            cursor.connection.rollback()
+        except Exception:
+            pass
     for m in historial:
         m['reacciones'] = por_mensaje.get(m.get('id'), [])
 
@@ -7186,12 +7193,12 @@ def poner_reaccion(mensaje_id, uid, emoji):
         if emoji:
             if not _emoji_reaccion_valido(emoji):
                 return False
-            cursor.execute("""INSERT INTO reacciones (mensaje_id, usuario_id, emoji) VALUES (%s, %s, %s)
+            cursor.execute("""INSERT INTO reacciones_msg (mensaje_id, usuario_id, emoji) VALUES (%s, %s, %s)
                               ON CONFLICT (mensaje_id, usuario_id) DO UPDATE SET emoji = EXCLUDED.emoji, fecha = (NOW() AT TIME ZONE 'utc')""",
                            (mensaje_id, uid, emoji))
         else:
-            cursor.execute("DELETE FROM reacciones WHERE mensaje_id = %s AND usuario_id = %s", (mensaje_id, uid))
-        cursor.execute("SELECT usuario_id, emoji FROM reacciones WHERE mensaje_id = %s ORDER BY fecha", (mensaje_id,))
+            cursor.execute("DELETE FROM reacciones_msg WHERE mensaje_id = %s AND usuario_id = %s", (mensaje_id, uid))
+        cursor.execute("SELECT usuario_id, emoji FROM reacciones_msg WHERE mensaje_id = %s ORDER BY fecha", (mensaje_id,))
         lista = [{'u': r['usuario_id'], 'e': r['emoji']} for r in cursor.fetchall()]
         conn.commit()
         cursor.close()

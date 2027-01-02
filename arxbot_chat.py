@@ -129,15 +129,15 @@ def crear_tablas():
     conn = _db()
     try:
         cur = conn.cursor()
-        cur.execute('''CREATE TABLE IF NOT EXISTS arxbot_apis (
+        cur.execute('''CREATE TABLE IF NOT EXISTS arxbotia_apis (
             id SERIAL PRIMARY KEY, usuario_id TEXT NOT NULL, proveedor TEXT NOT NULL, clave TEXT NOT NULL, sufijo TEXT,
             estado TEXT DEFAULT 'validando', detalle TEXT, creada TIMESTAMP DEFAULT (NOW() AT TIME ZONE 'utc'))''')
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_arxbot_apis_usuario ON arxbot_apis (usuario_id)")
-        cur.execute('''CREATE TABLE IF NOT EXISTS arxbot_modelos (
-            api_id INTEGER NOT NULL REFERENCES arxbot_apis(id) ON DELETE CASCADE, modelo TEXT NOT NULL, tam REAL,
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_arxbotia_apis_usuario ON arxbotia_apis (usuario_id)")
+        cur.execute('''CREATE TABLE IF NOT EXISTS arxbotia_modelos (
+            api_id INTEGER NOT NULL REFERENCES arxbotia_apis(id) ON DELETE CASCADE, modelo TEXT NOT NULL, tam REAL,
             razonamiento BOOLEAN DEFAULT FALSE, funciona BOOLEAN DEFAULT FALSE, gratis BOOLEAN DEFAULT TRUE,
             nivel INTEGER, agotado_hasta TIMESTAMP, PRIMARY KEY (api_id, modelo))''')
-        cur.execute('''CREATE TABLE IF NOT EXISTS arxbot_config (
+        cur.execute('''CREATE TABLE IF NOT EXISTS arxbotia_config (
             usuario_id TEXT PRIMARY KEY, esfuerzo TEXT DEFAULT 'medio', nivel INTEGER DEFAULT 1,
             limite_palabras INTEGER DEFAULT 5000)''')
         conn.commit()
@@ -280,7 +280,7 @@ def validar_api(api_id):
     conn = _db()
     try:
         cur = conn.cursor()
-        cur.execute("SELECT usuario_id, proveedor, clave FROM arxbot_apis WHERE id = %s", (api_id,))
+        cur.execute("SELECT usuario_id, proveedor, clave FROM arxbotia_apis WHERE id = %s", (api_id,))
         f = cur.fetchone()
         cur.close()
     finally:
@@ -307,7 +307,7 @@ def validar_api(api_id):
         conn = _db()
         try:
             cur = conn.cursor()
-            cur.execute("DELETE FROM arxbot_modelos WHERE api_id = %s", (api_id,))
+            cur.execute("DELETE FROM arxbotia_modelos WHERE api_id = %s", (api_id,))
             buenos = 0
             for c, r in zip(muestra, resultados):
                 if r == 'pago':
@@ -315,7 +315,7 @@ def validar_api(api_id):
                 funciona = r in ('ok', 'limitado')
                 buenos += 1 if funciona else 0
                 agotado = (_ahora() + datetime.timedelta(minutes=10)) if r == 'limitado' else None
-                cur.execute("""INSERT INTO arxbot_modelos (api_id, modelo, tam, razonamiento, funciona, gratis, agotado_hasta)
+                cur.execute("""INSERT INTO arxbotia_modelos (api_id, modelo, tam, razonamiento, funciona, gratis, agotado_hasta)
                                VALUES (%s, %s, %s, %s, %s, TRUE, %s)""",
                             (api_id, c['modelo'], c['tam'], c['razonamiento'], funciona, agotado))
             conn.commit()
@@ -337,7 +337,7 @@ def _guardar_estado_api(api_id, estado, detalle):
     conn = _db()
     try:
         cur = conn.cursor()
-        cur.execute("UPDATE arxbot_apis SET estado = %s, detalle = %s WHERE id = %s", (estado, detalle, api_id))
+        cur.execute("UPDATE arxbotia_apis SET estado = %s, detalle = %s WHERE id = %s", (estado, detalle, api_id))
         conn.commit()
         cur.close()
     finally:
@@ -348,15 +348,15 @@ def recalcular_niveles(uid):
     conn = _db()
     try:
         cur = conn.cursor()
-        cur.execute("""SELECT m.api_id, m.modelo, m.tam FROM arxbot_modelos m JOIN arxbot_apis a ON a.id = m.api_id
+        cur.execute("""SELECT m.api_id, m.modelo, m.tam FROM arxbotia_modelos m JOIN arxbotia_apis a ON a.id = m.api_id
                        WHERE a.usuario_id = %s AND a.estado = 'ok' AND m.funciona AND m.gratis
                        ORDER BY m.tam DESC, m.modelo""", (uid,))
         filas = cur.fetchall()
-        cur.execute("""UPDATE arxbot_modelos SET nivel = NULL WHERE api_id IN (SELECT id FROM arxbot_apis WHERE usuario_id = %s)""", (uid,))
+        cur.execute("""UPDATE arxbotia_modelos SET nivel = NULL WHERE api_id IN (SELECT id FROM arxbotia_apis WHERE usuario_id = %s)""", (uid,))
         n = len(filas)
         for i, f in enumerate(filas):
             nivel = min(NIVELES, (i * NIVELES) // n + 1)
-            cur.execute("UPDATE arxbot_modelos SET nivel = %s WHERE api_id = %s AND modelo = %s", (nivel, f['api_id'], f['modelo']))
+            cur.execute("UPDATE arxbotia_modelos SET nivel = %s WHERE api_id = %s AND modelo = %s", (nivel, f['api_id'], f['modelo']))
         conn.commit()
         cur.close()
     finally:
@@ -367,7 +367,7 @@ def recalcular_niveles(uid):
 # Estado que ve la persona
 # ----------------------------------------------------------------------------------------------------------------
 def _config(cur, uid):
-    cur.execute("SELECT esfuerzo, nivel, limite_palabras FROM arxbot_config WHERE usuario_id = %s", (uid,))
+    cur.execute("SELECT esfuerzo, nivel, limite_palabras FROM arxbotia_config WHERE usuario_id = %s", (uid,))
     f = cur.fetchone()
     if not f:
         return {'esfuerzo': 'medio', 'nivel': 1, 'limite_palabras': LIMITE_PALABRAS_DEFECTO}
@@ -391,10 +391,10 @@ def estado(uid):
     try:
         cur = conn.cursor()
         cfg = _config(cur, uid)
-        cur.execute("SELECT id, proveedor, sufijo, estado, detalle FROM arxbot_apis WHERE usuario_id = %s ORDER BY id", (uid,))
+        cur.execute("SELECT id, proveedor, sufijo, estado, detalle FROM arxbotia_apis WHERE usuario_id = %s ORDER BY id", (uid,))
         apis = cur.fetchall()
-        cur.execute("""SELECT m.api_id, m.modelo, m.nivel, m.funciona, m.agotado_hasta FROM arxbot_modelos m
-                       JOIN arxbot_apis a ON a.id = m.api_id WHERE a.usuario_id = %s""", (uid,))
+        cur.execute("""SELECT m.api_id, m.modelo, m.nivel, m.funciona, m.agotado_hasta FROM arxbotia_modelos m
+                       JOIN arxbotia_apis a ON a.id = m.api_id WHERE a.usuario_id = %s""", (uid,))
         modelos = cur.fetchall()
         usadas = palabras_usadas(cur, uid)
         ck = clave_chat(uid)
@@ -485,7 +485,7 @@ def _candidatos_para(uid, nivel_inicial):
     try:
         cur = conn.cursor()
         cur.execute("""SELECT m.api_id, m.modelo, m.nivel, m.razonamiento, m.tam, a.proveedor, a.clave
-                       FROM arxbot_modelos m JOIN arxbot_apis a ON a.id = m.api_id
+                       FROM arxbotia_modelos m JOIN arxbotia_apis a ON a.id = m.api_id
                        WHERE a.usuario_id = %s AND a.estado = 'ok' AND m.funciona AND m.gratis AND m.nivel IS NOT NULL
                          AND m.nivel >= %s AND (m.agotado_hasta IS NULL OR m.agotado_hasta <= %s)
                        ORDER BY m.nivel, m.tam DESC, m.api_id""", (uid, nivel_inicial, _ahora()))
@@ -500,11 +500,11 @@ def _marcar_agotado(api_id, modelo, hasta, funciona=None):
     try:
         cur = conn.cursor()
         if funciona is False:
-            cur.execute("UPDATE arxbot_modelos SET funciona = FALSE WHERE api_id = %s AND modelo = %s", (api_id, modelo))
+            cur.execute("UPDATE arxbotia_modelos SET funciona = FALSE WHERE api_id = %s AND modelo = %s", (api_id, modelo))
         elif funciona is None and hasta is None:
             pass
         else:
-            cur.execute("UPDATE arxbot_modelos SET agotado_hasta = %s WHERE api_id = %s AND modelo = %s", (hasta, api_id, modelo))
+            cur.execute("UPDATE arxbotia_modelos SET agotado_hasta = %s WHERE api_id = %s AND modelo = %s", (hasta, api_id, modelo))
         conn.commit()
         cur.close()
     finally:
@@ -586,7 +586,7 @@ def generar_respuesta(uid):
         conn = _db()
         try:
             cur = conn.cursor()
-            cur.execute("""SELECT 1 FROM arxbot_modelos m JOIN arxbot_apis a ON a.id = m.api_id
+            cur.execute("""SELECT 1 FROM arxbotia_modelos m JOIN arxbotia_apis a ON a.id = m.api_id
                            WHERE a.usuario_id = %s AND a.estado = 'ok' AND m.funciona AND m.gratis AND m.nivel IS NOT NULL LIMIT 1""", (uid,))
             hubo_cuota = cur.fetchone() is not None
             cur.close()
@@ -799,13 +799,13 @@ def _registrar_eventos(socketio):
         conn = _db()
         try:
             cur = conn.cursor()
-            cur.execute("SELECT clave FROM arxbot_apis WHERE usuario_id = %s AND proveedor = %s", (uid, proveedor))
+            cur.execute("SELECT clave FROM arxbotia_apis WHERE usuario_id = %s AND proveedor = %s", (uid, proveedor))
             existentes = cur.fetchall()
             if len(existentes) >= MAX_APIS_POR_PROVEEDOR:
                 return {'ok': False, 'mensaje': 'Ya tienes %d claves de %s (es el máximo). Borra una para añadir otra.' % (MAX_APIS_POR_PROVEEDOR, PROVEEDORES[proveedor]['nombre'])}
             if any(descifrar(e['clave']) == clave for e in existentes):
                 return {'ok': False, 'mensaje': 'Esa clave ya está añadida.'}
-            cur.execute("INSERT INTO arxbot_apis (usuario_id, proveedor, clave, sufijo, estado, detalle) VALUES (%s, %s, %s, %s, 'validando', 'Comprobando la clave y los modelos gratis...') RETURNING id",
+            cur.execute("INSERT INTO arxbotia_apis (usuario_id, proveedor, clave, sufijo, estado, detalle) VALUES (%s, %s, %s, %s, 'validando', 'Comprobando la clave y los modelos gratis...') RETURNING id",
                         (uid, proveedor, cifrar(clave), clave[-4:]))
             api_id = cur.fetchone()['id']
             conn.commit()
@@ -822,7 +822,7 @@ def _registrar_eventos(socketio):
         conn = _db()
         try:
             cur = conn.cursor()
-            cur.execute("DELETE FROM arxbot_apis WHERE id = %s AND usuario_id = %s", (data.get('api_id'), uid))
+            cur.execute("DELETE FROM arxbotia_apis WHERE id = %s AND usuario_id = %s", (data.get('api_id'), uid))
             conn.commit()
             cur.close()
         finally:
@@ -837,7 +837,7 @@ def _registrar_eventos(socketio):
         conn = _db()
         try:
             cur = conn.cursor()
-            cur.execute("UPDATE arxbot_apis SET estado = 'validando', detalle = 'Comprobando la clave y los modelos gratis...' WHERE id = %s AND usuario_id = %s RETURNING id",
+            cur.execute("UPDATE arxbotia_apis SET estado = 'validando', detalle = 'Comprobando la clave y los modelos gratis...' WHERE id = %s AND usuario_id = %s RETURNING id",
                         (data.get('api_id'), uid))
             f = cur.fetchone()
             conn.commit()
@@ -863,7 +863,7 @@ def _registrar_eventos(socketio):
                 cfg['nivel'] = data['nivel']
             if isinstance(data.get('limite_palabras'), int) and not isinstance(data.get('limite_palabras'), bool):
                 cfg['limite_palabras'] = max(LIMITE_PALABRAS_MIN, min(LIMITE_PALABRAS_MAX, data['limite_palabras']))
-            cur.execute("""INSERT INTO arxbot_config (usuario_id, esfuerzo, nivel, limite_palabras) VALUES (%s, %s, %s, %s)
+            cur.execute("""INSERT INTO arxbotia_config (usuario_id, esfuerzo, nivel, limite_palabras) VALUES (%s, %s, %s, %s)
                            ON CONFLICT (usuario_id) DO UPDATE SET esfuerzo = EXCLUDED.esfuerzo, nivel = EXCLUDED.nivel, limite_palabras = EXCLUDED.limite_palabras""",
                         (uid, cfg['esfuerzo'], cfg['nivel'], cfg['limite_palabras']))
             conn.commit()
@@ -876,7 +876,7 @@ def _registrar_eventos(socketio):
     socketio.on_event('arxbot_agregar_api', _seguro(ev_agregar))
     socketio.on_event('arxbot_quitar_api', _seguro(ev_quitar))
     socketio.on_event('arxbot_reprobar_api', _seguro(ev_reprobar))
-    socketio.on_event('arxbot_config', _seguro(ev_config))
+    socketio.on_event('arxbotia_config', _seguro(ev_config))
 
 
 def servir_logo():
@@ -931,7 +931,7 @@ def iniciar(socketio, get_db, sid_a_usuario, registrar_archivo, url_archivo, pon
     try:
         conn = get_db()
         cur = conn.cursor()
-        cur.execute("SELECT id FROM arxbot_apis WHERE estado = 'validando'")
+        cur.execute("SELECT id FROM arxbotia_apis WHERE estado = 'validando'")
         pendientes = [f['id'] for f in cur.fetchall()]
         cur.close()
         conn.close()
