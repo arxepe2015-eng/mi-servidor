@@ -18,6 +18,11 @@ from psycopg2.pool import ThreadedConnectionPool
 from flask import Flask, render_template_string, jsonify, Response, request
 from flask_socketio import SocketIO, emit, rooms
 from pywebpush import webpush, WebPushException
+try:
+    import arxbot   # el chatbot vive en su propio archivo (arxbot.py)
+except Exception as _e_arxbot:
+    arxbot = None
+    print('ArxBot no está disponible:', repr(_e_arxbot), flush=True)
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = 'arxechat_clave_secreta_123'
@@ -451,6 +456,15 @@ def _init_db_una_vez():
         )
     ''')
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_imagenes_perfil_hash ON imagenes_perfil (hash)")
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS reacciones (
+            mensaje_id INTEGER NOT NULL,
+            usuario_id TEXT NOT NULL,
+            emoji TEXT NOT NULL,
+            fecha TIMESTAMP DEFAULT (NOW() AT TIME ZONE 'utc'),
+            PRIMARY KEY (mensaje_id, usuario_id)
+        )
+    ''')
     cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS archivo_id INTEGER")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_mensajes_archivo ON mensajes (archivo_id) WHERE archivo_id IS NOT NULL")
     cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS sticker_id INTEGER")
@@ -715,6 +729,26 @@ HTML_LAYOUT = """
         .avatar-wrap { position: relative; display: inline-flex; flex: none; }
         .disp-propio { position: absolute; top: -4px; right: -5px; width: 19px; height: 19px; box-sizing: border-box; border-radius: 50%; background: var(--bg-card); border: 2px solid var(--accent); color: var(--text-main); display: flex; align-items: center; justify-content: center; pointer-events: none; }
         .disp-propio svg { width: 10px; height: 10px; fill: currentColor; }
+        /* ===== ArxBot ===== */
+        .sidebar { position: relative; }
+        .contacts-list { padding-bottom: 90px; }
+        .arxbot-fab { position: absolute; right: 18px; bottom: 18px; width: 58px; height: 58px; border-radius: 50%; border: none; padding: 0; cursor: pointer; background: #0066ff; box-shadow: 0 6px 18px rgba(0,0,0,.35); z-index: 20; }
+        .arxbot-fab img { width: 100%; height: 100%; border-radius: 50%; display: block; object-fit: cover; }
+        .arxbot-punto { position: absolute; top: -3px; right: -3px; min-width: 20px; height: 20px; border-radius: 10px; background: #25d366; color: #fff; font-size: .72rem; font-weight: 700; display: none; align-items: center; justify-content: center; padding: 0 5px; box-sizing: border-box; }
+        .arxbot-barra { display: none; gap: 6px 12px; flex-wrap: wrap; align-items: center; padding: 6px 14px; border-bottom: 1px solid var(--border-color); background: var(--bg-header); font-size: .82rem; color: var(--text-sub); }
+        .chat-header .arxbot-barra { border: none; background: none; padding: 3px 0 0; }
+        .arxbot-grupo { display: inline-flex; gap: 4px; align-items: center; }
+        .arxbot-grupo button { border: 1px solid var(--border-color); background: var(--bg-card); color: var(--text-main); border-radius: 14px; padding: 3px 11px; font-size: .8rem; cursor: pointer; }
+        .arxbot-grupo button.activo { background: var(--accent); color: #fff; border-color: var(--accent); }
+        .arxbot-grupo button.gris { opacity: .45; }
+        .arxbot-prov { margin: 8px 0 14px; }
+        .arxbot-api { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid rgba(128,128,128,.2); font-size: .85rem; }
+        .arxbot-api .aj-sub { flex: 1 1 100%; margin: 0; }
+        .reacs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; clear: both; }
+        .reac-chip { background: rgba(128,128,128,.25); border-radius: 12px; padding: 1px 7px; font-size: .85rem; cursor: pointer; line-height: 1.5; }
+        .reac-chip.mia { outline: 1px solid var(--accent); }
+        .reac-barra { display: flex; gap: 2px; padding: 2px 4px 6px; border-bottom: 1px solid rgba(128,128,128,.25); margin-bottom: 4px; }
+        .message-context-menu .reac-barra button { background: none; border: none; font-size: 1.4rem; cursor: pointer; padding: 2px 5px; min-width: 0; width: auto; }
         .ico-disp { width: 0.95em; height: 0.95em; vertical-align: -0.12em; margin-left: 4px; color: var(--text-sub); opacity: 0.9; flex: none; }
         .badge-verif { width: 2.3em; height: 2.3em; vertical-align: middle; margin: 0 0 0 4px; cursor: pointer; object-fit: contain; }
         .modal-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.8); display: flex; justify-content: center; align-items: center; z-index: 1000; }
@@ -1252,6 +1286,14 @@ HTML_LAYOUT = """
     </div>
 
     <div class="message-context-menu" id="messageContextMenu">
+        <div class="reac-barra" id="menuReacBarra">
+            <button type="button" onclick="reaccionarSeleccionado('👍')">👍</button>
+            <button type="button" onclick="reaccionarSeleccionado('❤️')">❤️</button>
+            <button type="button" onclick="reaccionarSeleccionado('😂')">😂</button>
+            <button type="button" onclick="reaccionarSeleccionado('😮')">😮</button>
+            <button type="button" onclick="reaccionarSeleccionado('😢')">😢</button>
+            <button type="button" onclick="reaccionarSeleccionado('🙏')">🙏</button>
+        </div>
         <button type="button" id="menuBtnReenviar" onclick="reenviarMensajeSeleccionado()">Reenviar</button>
         <button type="button" id="menuBtnCopiar" onclick="copiarMensajeSeleccionado()">Copiar</button>
         <button type="button" id="menuBtnGuardarSticker" onclick="guardarStickerSeleccionado()">Guardar sticker</button>
@@ -1274,6 +1316,7 @@ HTML_LAYOUT = """
                     <button type="button" data-sec="privacidad" onclick="ajustesSeccion('privacidad')">Privacidad</button>
                     <button type="button" data-sec="aspecto" onclick="ajustesSeccion('aspecto')">Aspecto</button>
                     <button type="button" data-sec="guardado" onclick="ajustesSeccion('guardado')">Guardado de imágenes</button>
+                    <button type="button" data-sec="arxbot" onclick="ajustesSeccion('arxbot'); arxbotCargarEstado();">ArxBot</button>
                 </nav>
                 <div class="aj-paneles">
 
@@ -1415,6 +1458,20 @@ HTML_LAYOUT = """
                         </label>
                     </section>
 
+                    <section class="aj-panel" id="ajPanel-arxbot">
+                        <h3 class="aj-titulo">ArxBot</h3>
+                        <span class="aj-sub" style="display:block; margin-bottom:8px;">Tu asistente de IA dentro de Arxechat. Añade tus propias claves de API (máximo 3 de cada una). Al añadirlas se comprueba cuáles funcionan y solo se usan los modelos gratis; los de pago se ignoran. Tus claves se guardan cifradas y nunca se vuelven a mostrar.</span>
+                        <div id="arxbotApis"><span class="aj-sub">Cargando...</span></div>
+                        <div class="aj-fila" style="margin-top:10px;">
+                            <div>
+                                <b>Límite de memoria (palabras)</b>
+                                <span class="aj-sub" style="display:block;">ArxBot recuerda toda la conversación. Al llegar al límite tienes que borrar mensajes para seguir.</span>
+                            </div>
+                            <input type="number" id="arxbotLimite" min="500" max="60000" step="500" style="width:110px;" onchange="arxbotConfig({limite_palabras: parseInt(this.value, 10) || 5000})">
+                        </div>
+                        <span class="aj-sub" id="arxbotUso" style="display:block;"></span>
+                    </section>
+
                     <section class="aj-panel" id="ajPanel-guardado">
                         <h3 class="aj-titulo">Guardado de imágenes</h3>
                         <label class="aj-interruptor">
@@ -1528,6 +1585,10 @@ HTML_LAYOUT = """
                 </div>
             </div>
             <div class="contacts-list" id="contactsList"></div>
+            <button type="button" class="arxbot-fab" id="arxbotFab" onclick="abrirArxbot()" title="ArxBot" aria-label="Abrir ArxBot, el chatbot">
+                <img src="/arxbot/logo.png" alt="ArxBot">
+                <span class="arxbot-punto" id="arxbotPunto"></span>
+            </button>
         </div>
 
         <div class="chat-area" id="chatArea">
@@ -1547,6 +1608,21 @@ HTML_LAYOUT = """
                             <div id="activeName" class="contact-name">Contacto / Grupo</div>
                             <div id="activeStatus" style="font-size:0.8rem; color: var(--text-sub);">En línea</div>
                             <div id="activeTyping" style="display:none; font-size:0.8rem; color: var(--accent); font-weight: 600;"></div>
+                            <div class="arxbot-barra" id="arxbotBarra">
+                                <span>Esfuerzo</span>
+                                <span class="arxbot-grupo" id="arxbotEsfuerzo">
+                                    <button type="button" data-v="bajo" onclick="arxbotConfig({esfuerzo:'bajo'})">Bajo</button>
+                                    <button type="button" data-v="medio" onclick="arxbotConfig({esfuerzo:'medio'})">Medio</button>
+                                    <button type="button" data-v="alto" onclick="arxbotConfig({esfuerzo:'alto'})">Alto</button>
+                                </span>
+                                <span>Modelo</span>
+                                <span class="arxbot-grupo" id="arxbotNiveles">
+                                    <button type="button" data-n="1" onclick="arxbotConfig({nivel:1})">1</button>
+                                    <button type="button" data-n="2" onclick="arxbotConfig({nivel:2})">2</button>
+                                    <button type="button" data-n="3" onclick="arxbotConfig({nivel:3})">3</button>
+                                </span>
+                                <span id="arxbotInfo" style="flex:1 1 100%;"></span>
+                            </div>
                         </div>
                         <button type="button" id="btnAddContactBanner" class="add-contact-banner" style="display:none;" onclick="guardarContactoOAceptarGrupo()"></button>
                     </div>
@@ -3225,6 +3301,7 @@ HTML_LAYOUT = """
                 }
             }
             contactosDelServidor = true;
+            if (!arxbotEstado) arxbotCargarEstado();
             setTimeout(refrescarEstados, 800);
             // El chat que tengo abierto y a la vista nunca enseña contador de "sin leer".
             if (contactoActivo && document.visibilityState === 'visible') {
@@ -3513,7 +3590,178 @@ HTML_LAYOUT = """
             if (!el || !contactoActivo) return;
             el.textContent = contactoActivo.nombre;
             el.insertAdjacentHTML('beforeend', htmlDispositivo(contactoActivo) + htmlInsignia(contactoActivo));
+            const barraBot = document.getElementById('arxbotBarra');
+            if (barraBot) barraBot.style.display = contactoActivo.esBot ? 'flex' : 'none';
+            if (contactoActivo.esBot) { arxbotSinLeer = 0; arxbotPintar(); }
         }
+
+        // ===== ArxBot (el chatbot) =====
+        const ARXBOT_CONTACTO = { id: 'ARXBOT', nombre: 'ArxBot', foto: '/arxbot/logo.png', esGuardado: true, esGrupo: false, esBot: true, sinLeer: 0 };
+        let arxbotEstado = null;
+        let arxbotSinLeer = 0;
+        let arxbotFormAbierto = null;
+        function abrirArxbot() {
+            arxbotSinLeer = 0;
+            seleccionarContacto(ARXBOT_CONTACTO);
+            arxbotCargarEstado();
+        }
+        function arxbotCargarEstado() {
+            if (!miUsuario || !socket.connected) return;
+            socket.emit('arxbot_estado', { usuario_id: miUsuario.id }, (r) => {
+                if (r && r.ok) { arxbotEstado = r.estado; if (!arxbotEstadoInicial) { arxbotEstadoInicial = true; arxbotSinLeer = r.estado.sin_leer || 0; } arxbotPintar(); }
+            });
+        }
+        let arxbotEstadoInicial = false;
+        function arxbotConfig(cambios) {
+            if (!miUsuario) return;
+            socket.emit('arxbot_config', Object.assign({ usuario_id: miUsuario.id }, cambios), (r) => {
+                if (r && r.ok) { arxbotEstado = r.estado; arxbotPintar(); }
+            });
+        }
+        function arxbotPintar() {
+            const punto = document.getElementById('arxbotPunto');
+            if (punto) {
+                const n = (contactoActivo && contactoActivo.esBot) ? 0 : arxbotSinLeer;
+                punto.textContent = n > 99 ? '99+' : String(n);
+                punto.style.display = n > 0 ? 'flex' : 'none';
+            }
+            const est = arxbotEstado;
+            if (!est) return;
+            document.querySelectorAll('#arxbotEsfuerzo button').forEach(b => b.classList.toggle('activo', b.dataset.v === est.esfuerzo));
+            document.querySelectorAll('#arxbotNiveles button').forEach(b => {
+                const n = Number(b.dataset.n);
+                const niv = est.niveles.find(x => x.nivel === n) || {};
+                b.classList.toggle('activo', n === est.nivel);
+                b.classList.toggle('gris', !niv.disponible);
+                b.textContent = niv.disponible ? String(n) : (String(n) + (niv.motivo === 'agotado' ? ' · agotado' : ' · sin modelos'));
+                b.title = niv.disponible ? ('Modelo ' + n + ': ' + niv.modelos + ' modelos') : (niv.motivo === 'agotado' ? 'Uso limitado: cuota agotada, vuelve mañana' : 'Sin modelos: añade una API en Ajustes → ArxBot');
+            });
+            const info = document.getElementById('arxbotInfo');
+            if (info) {
+                const actual = est.niveles.find(x => x.nivel === est.nivel) || {};
+                let t = 'Memoria: ' + est.palabras_usadas + ' / ' + est.limite_palabras + ' palabras';
+                if (!est.apis.some(a => a.estado === 'ok')) t = 'Aún no hay ninguna API funcionando. Añádela en Ajustes → ArxBot.';
+                else if (!est.niveles.some(x => x.disponible)) t = 'Uso limitado: cuota agotada, vuelve mañana. · ' + t;
+                else if (!actual.disponible) t = 'El modelo ' + est.nivel + ' está en uso limitado (cuota agotada): se usará el siguiente. · ' + t;
+                if (est.ultimo_modelo) t += ' · Último: ' + est.ultimo_modelo;
+                info.textContent = t;
+            }
+            arxbotPintarAjustes();
+        }
+        function arxbotPintarAjustes() {
+            const cont = document.getElementById('arxbotApis');
+            const est = arxbotEstado;
+            if (!cont || !est) return;
+            if (arxbotFormAbierto && document.activeElement && document.activeElement.id === 'arxbotClaveInput') return; // no molestar mientras se escribe la clave
+            let h = '';
+            [['nvidia', 'NVIDIA'], ['openrouter', 'OpenRouter']].forEach(([p, nombre]) => {
+                const lista = est.apis.filter(a => a.proveedor === p);
+                h += '<div class="arxbot-prov"><div class="aj-fila"><b>' + nombre + '</b><span class="aj-sub">' + lista.length + ' / ' + est.max_apis + '</span></div>';
+                lista.forEach(a => {
+                    const icono = a.estado === 'ok' ? '✅ Funciona' : (a.estado === 'validando' ? '⏳ Comprobando...' : (a.estado === 'sin_modelos' ? '⚠️ Sin modelos' : '❌ No funciona'));
+                    h += '<div class="arxbot-api"><span>•••• ' + escHtmlCompartir(a.sufijo || '') + '</span><b>' + icono + '</b>' +
+                         '<button type="button" class="btn-action aj-btn-chico" onclick="arxbotReprobar(' + Number(a.id) + ')">Comprobar</button>' +
+                         '<button type="button" class="btn-action aj-btn-chico" onclick="arxbotQuitar(' + Number(a.id) + ')">Borrar</button>' +
+                         '<span class="aj-sub">' + escHtmlCompartir(a.detalle || '') + '</span></div>';
+                });
+                if (lista.length < est.max_apis) {
+                    if (arxbotFormAbierto === p) {
+                        h += '<div class="aj-fila"><input type="password" id="arxbotClaveInput" placeholder="Pega aquí tu clave de ' + nombre + '" autocomplete="off" style="flex:1;">' +
+                             '<button type="button" class="btn-action aj-btn-chico" onclick="arxbotGuardarApi(\\'' + p + '\\')">Guardar</button>' +
+                             '<button type="button" class="btn-action aj-btn-chico" onclick="arxbotFormAbierto=null; arxbotPintarAjustes();">Cancelar</button></div>';
+                    } else {
+                        h += '<button type="button" class="btn-action aj-btn-chico" onclick="arxbotFormAbierto=\\'' + p + '\\'; arxbotPintarAjustes(); setTimeout(() => { const i = document.getElementById(\\'arxbotClaveInput\\'); if (i) i.focus(); }, 30);">Añadir nueva API</button>';
+                    }
+                }
+                h += '</div>';
+            });
+            cont.innerHTML = h;
+            const lim = document.getElementById('arxbotLimite');
+            if (lim && document.activeElement !== lim) lim.value = est.limite_palabras;
+            const uso = document.getElementById('arxbotUso');
+            if (uso) uso.textContent = 'Memoria usada ahora: ' + est.palabras_usadas + ' de ' + est.limite_palabras + ' palabras.';
+        }
+        function arxbotGuardarApi(proveedor) {
+            const inp = document.getElementById('arxbotClaveInput');
+            const clave = inp ? inp.value.trim() : '';
+            if (!clave) return;
+            socket.emit('arxbot_agregar_api', { usuario_id: miUsuario.id, proveedor: proveedor, clave: clave }, (r) => {
+                if (!r || !r.ok) { alert((r && r.mensaje) || 'No se pudo añadir la clave.'); return; }
+                arxbotFormAbierto = null;
+                arxbotEstado = r.estado;
+                arxbotPintar();
+            });
+        }
+        function arxbotQuitar(id) {
+            if (!confirm('¿Borrar esta clave de API?')) return;
+            socket.emit('arxbot_quitar_api', { usuario_id: miUsuario.id, api_id: id }, (r) => { if (r && r.ok) { arxbotEstado = r.estado; arxbotPintar(); } });
+        }
+        function arxbotReprobar(id) {
+            socket.emit('arxbot_reprobar_api', { usuario_id: miUsuario.id, api_id: id }, (r) => { if (r && r.ok) { arxbotEstado = r.estado; arxbotPintar(); } });
+        }
+        socket.on('arxbot_estado_cambio', (est) => { arxbotEstado = est; arxbotPintar(); });
+        socket.on('arxbot_pensando', (d) => {
+            const t = document.getElementById('activeTyping');
+            if (!t || !contactoActivo || !contactoActivo.esBot) return;
+            if (d && d.activo) {
+                t.textContent = 'escribiendo...' + (d.modelo ? ' (' + d.modelo + ')' : '');
+                t.style.display = 'block';
+                document.getElementById('activeStatus').style.display = 'none';
+            } else {
+                t.style.display = 'none';
+                t.textContent = '';
+                document.getElementById('activeStatus').style.display = '';
+            }
+        });
+        socket.on('arxbot_aviso', (d) => { if (d && d.mensaje) alert(d.mensaje); });
+        socket.on('arxbot_rechazado', (d) => {
+            if (!d) return;
+            const fila = Array.from(document.querySelectorAll('[data-temp-id]')).find(f => f.dataset.tempId === d.tempId);
+            if (fila) fila.remove();
+            alert(d.mensaje || 'ArxBot no pudo recibir el mensaje.');
+            arxbotCargarEstado();
+        });
+
+        // ===== Reacciones a mensajes =====
+        function pintarReaccionesEn(msgElement, lista) {
+            if (!msgElement) return;
+            const viejo = msgElement.querySelector('.reacs');
+            if (viejo) viejo.remove();
+            if (!lista || !lista.length) return;
+            const agrupadas = {};
+            lista.forEach(r => { (agrupadas[r.e] = agrupadas[r.e] || []).push(r.u); });
+            const caja = document.createElement('div');
+            caja.className = 'reacs';
+            Object.keys(agrupadas).forEach(e => {
+                const quienes = agrupadas[e];
+                const mia = !!(miUsuario && quienes.includes(miUsuario.id));
+                const chip = document.createElement('span');
+                chip.className = 'reac-chip' + (mia ? ' mia' : '');
+                chip.textContent = e + (quienes.length > 1 ? ' ' + quienes.length : '');
+                chip.onclick = (ev) => {
+                    ev.stopPropagation();
+                    const fila = msgElement.closest('.msg-row');
+                    if (fila && fila.dataset.messageId) socket.emit('reaccionar', { usuario_id: miUsuario.id, mensaje_id: Number(fila.dataset.messageId), emoji: mia ? null : e });
+                };
+                caja.appendChild(chip);
+            });
+            msgElement.appendChild(caja);
+        }
+        function reaccionarSeleccionado(emoji) {
+            const id = mensajeSeleccionadoParaEliminar;
+            cerrarMenuMensaje();
+            if (!id || !miUsuario) return;
+            const msg = cacheMensajes[id];
+            const miReac = msg && (msg.reacciones || []).find(r => r.u === miUsuario.id);
+            socket.emit('reaccionar', { usuario_id: miUsuario.id, mensaje_id: Number(id), emoji: (miReac && miReac.e === emoji) ? null : emoji });
+        }
+        socket.on('reacciones_mensaje', (d) => {
+            if (!d) return;
+            const m = cacheMensajes[d.mensaje_id];
+            if (m) m.reacciones = d.reacciones;
+            const fila = document.querySelector('.msg-row[data-message-id="' + d.mensaje_id + '"]');
+            if (fila) pintarReaccionesEn(fila.querySelector('.message'), d.reacciones);
+        });
 
         function renderizarContactos() {
             const listaDiv = document.getElementById('contactsList');
@@ -3693,7 +3941,7 @@ HTML_LAYOUT = """
             ver('menuBtnCopiar', esTexto);
             ver('menuBtnInfo', esMio && !!(contactoActivo && contactoActivo.esGrupo));
             ver('menuBtnEditar', esMio);
-            ver('menuBtnEliminar', esMio);
+            ver('menuBtnEliminar', esMio || !!(msgSel && msgSel.emisor === 'ARXBOT'));
             menu.style.display = 'block';
             const margin = 8;
             const rect = menu.getBoundingClientRect();
@@ -3930,6 +4178,7 @@ HTML_LAYOUT = """
                 tickHtml = `<span class="tick-leido tick-grupo ${todos}" onclick="abrirQuienHaVisto(${msg.id !== undefined && msg.id !== null ? Number(msg.id) : 0})">&#10003;${vn > 0 ? '<small>' + vn + '</small>' : ''}</span>`;
             }
             msgElement.innerHTML = `${senderHeader}${quotedHtml}${formatearTextoConLinks(msg.texto)}<span class="message-time">${horaLocal}${tickHtml}</span>`;
+            if (msg.reacciones && msg.reacciones.length) pintarReaccionesEn(msgElement, msg.reacciones);
             
             rowDiv.innerHTML = avatarHtml + '<span class="reply-icon">↩️</span>';
             rowDiv.appendChild(msgElement);
@@ -4303,6 +4552,7 @@ HTML_LAYOUT = """
             // Si es el eco de un mensaje que yo mismo mandé, ya lo pinté al instante
             // al pulsar "Enviar" (ver sendMessage). Si encontramos su fila por tempId,
             // no lo volvemos a pintar para no duplicarlo.
+            if (data.emisor === 'ARXBOT' && !esDelChatActivo) { arxbotSinLeer++; arxbotPintar(); }
             cacheAgregarMensaje(data);
             if (data.emisor !== miUsuario.id) quitarEscribiendo((data.esGrupo || data.es_grupo) ? data.receptor : data.emisor, data.emisor);
             {
@@ -4365,6 +4615,7 @@ HTML_LAYOUT = """
             if (fila) fila.remove();
             cacheQuitarMensaje(data.mensaje_id);
             cerrarMenuMensaje();
+            if (contactoActivo && contactoActivo.esBot) arxbotCargarEstado();
         });
 
         socket.on('eliminar_mensaje_resultado', (res) => {
@@ -5960,7 +6211,7 @@ def desconectar():
 def consultar_estado_usuario(data):
     usuario_id = data['usuario_id']
     _limpiar_conexiones_muertas()
-    en_linea = bool(usuario_a_sids.get(usuario_id))
+    en_linea = bool(usuario_a_sids.get(usuario_id)) or usuario_id == 'ARXBOT'   # ArxBot siempre está en línea
     ultima = None
     if not en_linea:
         conn = get_db()
@@ -6816,11 +7067,13 @@ def eliminar_mensaje(data):
         if not msg:
             emit('eliminar_mensaje_resultado', {'exito': False, 'mensaje': 'El mensaje ya no existe.'})
             return
-        if msg['emisor'] != usuario_id:
+        es_de_bot = msg['emisor'] == 'ARXBOT' and msg['receptor'] == usuario_id
+        if msg['emisor'] != usuario_id and not es_de_bot:
             emit('eliminar_mensaje_resultado', {'exito': False, 'mensaje': 'Solo puedes eliminar tus propios mensajes.'})
             return
 
-        _borrar_mensajes(cursor, "id = %s AND emisor = %s", (mensaje_id, usuario_id))
+        _borrar_mensajes(cursor, "id = %s AND emisor = %s", (mensaje_id, msg['emisor']))
+        cursor.execute("DELETE FROM reacciones WHERE mensaje_id = %s", (mensaje_id,))
         conn.commit()
 
         aviso = {'mensaje_id': msg['id'], 'clave_chat': msg['clave_chat']}
@@ -6887,6 +7140,72 @@ def _marcar_grupo_leido(cursor, grupo_id, usuario_id, hasta=None):
         """, (grupo_id, usuario_id, hasta))
     return cursor.fetchone() is not None
 
+def _emoji_reaccion_valido(e):
+    return isinstance(e, str) and 0 < len(e) <= 8 and not re.search(r'[A-Za-z0-9<>&"\'\\\s]', e)
+
+def _adjuntar_reacciones(cursor, historial):
+    """Añade a cada mensaje del historial su lista de reacciones: [{'u': quien, 'e': emoji}]."""
+    ids = [m['id'] for m in historial if m.get('id') is not None]
+    if not ids:
+        return
+    cursor.execute("SELECT mensaje_id, usuario_id, emoji FROM reacciones WHERE mensaje_id = ANY(%s) ORDER BY fecha", (ids,))
+    por_mensaje = {}
+    for r in cursor.fetchall():
+        por_mensaje.setdefault(r['mensaje_id'], []).append({'u': r['usuario_id'], 'e': r['emoji']})
+    for m in historial:
+        m['reacciones'] = por_mensaje.get(m.get('id'), [])
+
+def _puede_reaccionar(cursor, msg, uid):
+    if uid == 'ARXBOT':
+        return 'ARXBOT' in (msg['emisor'], msg['receptor'])
+    if msg['es_grupo']:
+        cursor.execute("SELECT 1 FROM miembros_grupo WHERE grupo_id = %s AND usuario_id = %s", (msg['clave_chat'], uid))
+        return cursor.fetchone() is not None
+    return uid in (msg['emisor'], msg['receptor'])
+
+def poner_reaccion(mensaje_id, uid, emoji):
+    """Pone (o cambia, o quita si emoji es None/vacío) la reacción de una persona a un mensaje y avisa a la conversación."""
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, clave_chat, emisor, receptor, es_grupo FROM mensajes WHERE id = %s", (mensaje_id,))
+        msg = cursor.fetchone()
+        if not msg or not _puede_reaccionar(cursor, msg, uid):
+            return False
+        if emoji:
+            if not _emoji_reaccion_valido(emoji):
+                return False
+            cursor.execute("""INSERT INTO reacciones (mensaje_id, usuario_id, emoji) VALUES (%s, %s, %s)
+                              ON CONFLICT (mensaje_id, usuario_id) DO UPDATE SET emoji = EXCLUDED.emoji, fecha = (NOW() AT TIME ZONE 'utc')""",
+                           (mensaje_id, uid, emoji))
+        else:
+            cursor.execute("DELETE FROM reacciones WHERE mensaje_id = %s AND usuario_id = %s", (mensaje_id, uid))
+        cursor.execute("SELECT usuario_id, emoji FROM reacciones WHERE mensaje_id = %s ORDER BY fecha", (mensaje_id,))
+        lista = [{'u': r['usuario_id'], 'e': r['emoji']} for r in cursor.fetchall()]
+        conn.commit()
+        cursor.close()
+    finally:
+        conn.close()
+    aviso = {'mensaje_id': mensaje_id, 'reacciones': lista}
+    if msg['es_grupo']:
+        socketio.emit('reacciones_mensaje', aviso, room=msg['clave_chat'])
+    else:
+        socketio.emit('reacciones_mensaje', aviso, room=msg['emisor'])
+        if msg['receptor'] != msg['emisor']:
+            socketio.emit('reacciones_mensaje', aviso, room=msg['receptor'])
+    return True
+
+@socketio.on('reaccionar')
+def reaccionar(data):
+    data = data or {}
+    uid = data.get('usuario_id')
+    if not uid or sid_a_usuario.get(request.sid) != uid or not isinstance(data.get('mensaje_id'), int):
+        return {'ok': False}
+    emoji = data.get('emoji') or None
+    if emoji is not None and not _emoji_reaccion_valido(emoji):
+        return {'ok': False}
+    return {'ok': bool(poner_reaccion(data['mensaje_id'], uid, emoji))}
+
 @socketio.on('cargar_historial')
 def cargar_historial(data):
     es_grupo = data.get('esGrupo', False)
@@ -6932,6 +7251,7 @@ def cargar_historial(data):
             item['fecha'] = fecha.isoformat() + ('Z' if fecha.tzinfo is None else '')
         historial.append(item)
 
+    _adjuntar_reacciones(cursor, historial)
     cursor.close()
     conn.close()
 
@@ -6976,6 +7296,7 @@ def cargar_mas_historial(data):
             item['fecha'] = fecha.isoformat() + ('Z' if fecha.tzinfo is None else '')
         historial.append(item)
 
+    _adjuntar_reacciones(cursor, historial)
     cursor.close()
     conn.close()
     emit('mas_historial_cargado', {'mensajes': historial, 'hay_mas': hay_mas})
@@ -7069,6 +7390,14 @@ def _procesar_mensaje_nuevo(data):
     # Guarda el mensaje, lo reparte en directo y manda las notificaciones push.
     # Lo usan tanto el socket (mensaje_enviado) como la respuesta rápida desde una notificación.
     es_grupo = data.get('esGrupo', 0)
+    if arxbot is not None and data.get('receptor') == 'ARXBOT' and not es_grupo:
+        # Mensaje para ArxBot: lo gestiona arxbot.py (guarda el mensaje y pide la respuesta a la IA).
+        try:
+            _sid_bot = request.sid
+        except Exception:
+            _sid_bot = None
+        arxbot.mensaje_de_usuario(data, _sid_bot)
+        return
     clave_chat = data['receptor'] if es_grupo else "_".join(sorted([data['emisor'], data['receptor']]))
     sticker_id = None
     if isinstance(data.get('texto'), str) and data['texto'].startswith('sticker:'):
@@ -8167,6 +8496,12 @@ def responder_desde_notificacion():
     if leidos:
         socketio.emit('contactos_cargados', _construir_lista_contactos(usuario_id), room=usuario_id)
     return jsonify({'ok': True})
+
+if DATABASE_URL and arxbot is not None:
+    try:
+        arxbot.iniciar(socketio, get_db, sid_a_usuario, _registrar_archivo, _url_archivo, poner_reaccion, app)
+    except Exception as e:
+        print('ArxBot no se pudo iniciar:', repr(e), flush=True)
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))

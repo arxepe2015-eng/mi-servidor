@@ -1,564 +1,929 @@
+# -*- coding: utf-8 -*-
 """
-ArxBot — Chatbot integrado estilo WhatsApp Web (Meta)
-- Configuración de APIs: NVIDIA y OpenRouter (máx 3 cada una)
-- Detección automática de modelos gratuitos, ignora de pago
-- 3 tiers de modelos (1=alto, 2=medio, 3=bajo) con 1-3 IAs por tier
-- Fallback automático cuando se agota cuota → siguiente IA del tier → siguiente tier
-- Niveles de esfuerzo (low/medium/high) por modelo
-- Memoria completa del chat con límite configurable de palabras
-- Reacciones: usuario ↔ bot
-- Generación de archivos
-- Nombre configurable: "Arxechat"
-"""
+ArxBot: el chatbot de Arxechat (un chat más, pero con una IA al otro lado).
 
+Se activa desde app.py con:  arxbot.iniciar(socketio, get_db, sid_a_usuario, registrar_archivo, url_archivo, poner_reaccion)
+
+- Cada persona añade sus propias claves de API (NVIDIA y/o OpenRouter, máximo 3 de cada una).
+- Al añadir una clave se comprueba si vale, se listan sus modelos GRATIS (los de pago se ignoran) y se prueba
+  cuáles funcionan de verdad.
+- Los modelos que funcionan se ordenan por tamaño y se reparten en 3 niveles: 1 (los más grandes), 2 (medios)
+  y 3 (los más ligeros). Cada nivel tiene varios modelos parecidos: cuando uno agota su cuota, el siguiente
+  sigue con la misma conversación. Si se gasta el nivel entero, pasa al siguiente nivel.
+- Es un único chat con memoria: se manda la conversación entera (hasta un límite de palabras que fija cada persona).
+"""
 import os
+import re
 import json
 import time
-import threading
+import html
+import base64
 import hashlib
-from dataclasses import dataclass, field, asdict
-from typing import Optional, List, Dict, Any
-from enum import Enum
-import requests
+import datetime
+import threading
+import mimetypes
+import urllib.request
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+
+try:
+    from cryptography.fernet import Fernet, InvalidToken
+except Exception:  # sin la librería las claves se guardan ofuscadas (no debería pasar: está en requirements.txt)
+    Fernet = None
+    InvalidToken = Exception
+
+BOT_ID = 'ARXBOT'
+BOT_NOMBRE = 'ArxBot'
+MAX_APIS_POR_PROVEEDOR = 3
+NIVELES = 3
+MAX_MODELOS_A_PROBAR = 15          # por clave: se prueban como mucho estos (repartidos de más grande a más pequeño)
+LIMITE_PALABRAS_DEFECTO = 5000
+LIMITE_PALABRAS_MIN, LIMITE_PALABRAS_MAX = 500, 60000
+MAX_CARACTERES_MENSAJE = 12000
+ESFUERZOS = ('bajo', 'medio', 'alto')
+MAX_TOKENS_POR_ESFUERZO = {'bajo': 1200, 'medio': 3000, 'alto': 6000}
+MAX_ARCHIVOS_POR_RESPUESTA = 5
+MAX_BYTES_ARCHIVO_IA = 1024 * 1024
+TIMEOUT_LLAMADA = 100
+DIR = os.path.dirname(os.path.abspath(__file__))
+
+PROVEEDORES = {
+    'nvidia': {'nombre': 'NVIDIA', 'base': os.environ.get('ARXBOT_URL_NVIDIA', 'https://integrate.api.nvidia.com/v1')},
+    'openrouter': {'nombre': 'OpenRouter', 'base': os.environ.get('ARXBOT_URL_OPENROUTER', 'https://openrouter.ai/api/v1')},
+}
+
+# Modelos de NVIDIA que no sirven para chatear (embeddings, visión, seguridad, voz, imagen...).
+NO_CHAT = ('embed', 'rerank', 'guard', 'safety', 'reward', 'retriev', 'parse', 'clip', 'ingest', 'vila', 'cosmos',
+           'riva', 'diffusion', 'flux', 'nvclip', 'paligemma', 'neva', 'kosmos', 'fuyu', 'deplot', 'vision', 'vl-',
+           '-vl', 'whisper', 'tts', 'asr', 'translate', 'usdcode', 'bge', 'arctic-embed', 'content-safety', 'topic-control',
+           'nemoguard', 'gliner', 'pii', 'molmim', 'genmol', 'diffdock', 'esm', 'evo2', 'proteinmpnn', 'rfdiffusion', 'fourcastnet')
+
+_salir = threading.Event()
+_ctx = {}                      # funciones que pasa app.py
+_ocupados = set()              # personas a las que ArxBot está contestando ahora mismo
+_ocupados_lock = threading.Lock()
+_ultimo_modelo = {}            # usuario -> "proveedor · modelo" con el que se contestó por última vez
+_cache_logo = {}
 
 
-# ============================================================
-# CONFIGURACIÓN
-# ============================================================
-class ModelTier(Enum):
-    TIER_1 = 1  # Alto (mejores modelos)
-    TIER_2 = 2  # Medio
-    TIER_3 = 3  # Bajo (fallback)
+# ----------------------------------------------------------------------------------------------------------------
+# Utilidades
+# ----------------------------------------------------------------------------------------------------------------
+def _ahora():
+    return datetime.datetime.utcnow()
+
+def _medianoche_utc():
+    d = _ahora()
+    return datetime.datetime(d.year, d.month, d.day) + datetime.timedelta(days=1)
+
+def _iso(dt):
+    return (dt.isoformat() + 'Z') if dt else None
+
+def _secreto():
+    base = (os.environ.get('ARXBOT_SECRET') or os.environ.get('SECRET_KEY') or os.environ.get('VAPID_PRIVATE_KEY')
+            or os.environ.get('insignias-key') or os.environ.get('INSIGNIAS_KEY') or 'arxbot')
+    return hashlib.sha256(('arxbot-claves:' + base).encode('utf-8')).digest()
+
+def cifrar(clave):
+    if Fernet:
+        return 'f:' + Fernet(base64.urlsafe_b64encode(_secreto())).encrypt(clave.encode('utf-8')).decode('ascii')
+    return 'b:' + base64.b64encode(clave.encode('utf-8')).decode('ascii')
+
+def descifrar(valor):
+    try:
+        if valor.startswith('f:') and Fernet:
+            return Fernet(base64.urlsafe_b64encode(_secreto())).decrypt(valor[2:].encode('ascii')).decode('utf-8')
+        if valor.startswith('b:'):
+            return base64.b64decode(valor[2:]).decode('utf-8')
+    except (InvalidToken, Exception):
+        pass
+    return None
+
+def _db():
+    return _ctx['get_db']()
+
+def clave_chat(uid):
+    return '_'.join(sorted([uid, BOT_ID]))
+
+def texto_plano(texto):
+    """Mensaje guardado (HTML) -> texto normal para pasárselo a la IA."""
+    t = texto or ''
+    if t.startswith('sticker:'):
+        return '[sticker]'
+    if t.startswith('<img'):
+        return '[foto adjunta]'
+    if t.startswith('📁 <a'):
+        m = re.search(r'download="([^"]*)"', t)
+        return '[archivo adjunto: %s]' % (html.unescape(m.group(1)) if m else 'archivo')
+    t = re.sub(r'<br\s*/?>', '\n', t)
+    return html.unescape(t)
+
+def contar_palabras(texto):
+    return len(texto_plano(texto).split())
 
 
-class EffortLevel(Enum):
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
+# ----------------------------------------------------------------------------------------------------------------
+# Base de datos
+# ----------------------------------------------------------------------------------------------------------------
+def crear_tablas():
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute('''CREATE TABLE IF NOT EXISTS arxbot_apis (
+            id SERIAL PRIMARY KEY, usuario_id TEXT NOT NULL, proveedor TEXT NOT NULL, clave TEXT NOT NULL, sufijo TEXT,
+            estado TEXT DEFAULT 'validando', detalle TEXT, creada TIMESTAMP DEFAULT (NOW() AT TIME ZONE 'utc'))''')
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_arxbot_apis_usuario ON arxbot_apis (usuario_id)")
+        cur.execute('''CREATE TABLE IF NOT EXISTS arxbot_modelos (
+            api_id INTEGER NOT NULL REFERENCES arxbot_apis(id) ON DELETE CASCADE, modelo TEXT NOT NULL, tam REAL,
+            razonamiento BOOLEAN DEFAULT FALSE, funciona BOOLEAN DEFAULT FALSE, gratis BOOLEAN DEFAULT TRUE,
+            nivel INTEGER, agotado_hasta TIMESTAMP, PRIMARY KEY (api_id, modelo))''')
+        cur.execute('''CREATE TABLE IF NOT EXISTS arxbot_config (
+            usuario_id TEXT PRIMARY KEY, esfuerzo TEXT DEFAULT 'medio', nivel INTEGER DEFAULT 1,
+            limite_palabras INTEGER DEFAULT 5000)''')
+        conn.commit()
+        cur.close()
+    finally:
+        conn.close()
 
 
-@dataclass
-class ModelInfo:
-    id: str
-    name: str
-    provider: str  # "nvidia" | "openrouter"
-    tier: ModelTier
-    effort: EffortLevel
-    is_free: bool = True
-    quota_exhausted: bool = False
-    last_used: float = 0
-    error_count: int = 0
+# ----------------------------------------------------------------------------------------------------------------
+# Llamadas HTTP a las APIs (compatibles con OpenAI)
+# ----------------------------------------------------------------------------------------------------------------
+def _http(metodo, url, clave=None, cuerpo=None, timeout=30, extra=None):
+    """Devuelve (estado_http, texto_respuesta). Estado 0 = no se pudo conectar / tiempo agotado."""
+    cab = {'Accept': 'application/json', 'User-Agent': 'Arxechat-ArxBot/1.0'}
+    if clave:
+        cab['Authorization'] = 'Bearer ' + clave
+    if extra:
+        cab.update(extra)
+    datos = None
+    if cuerpo is not None:
+        datos = json.dumps(cuerpo).encode('utf-8')
+        cab['Content-Type'] = 'application/json'
+    req = urllib.request.Request(url, data=datos, headers=cab, method=metodo)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode('utf-8', 'replace'), dict(r.headers)
+    except urllib.error.HTTPError as e:
+        try:
+            cuerpo_err = e.read().decode('utf-8', 'replace')
+        except Exception:
+            cuerpo_err = ''
+        return e.code, cuerpo_err, dict(e.headers or {})
+    except Exception as e:
+        return 0, repr(e), {}
+
+def _json(texto):
+    try:
+        return json.loads(texto)
+    except Exception:
+        return None
+
+def _extra_cabeceras(proveedor):
+    if proveedor == 'openrouter':
+        return {'HTTP-Referer': 'https://arxechat.onrender.com', 'X-Title': 'Arxechat ArxBot'}
+    return None
+
+def tam_modelo(mid):
+    """Tamaño aproximado (en miles de millones de parámetros) deducido del nombre. Es una estimación."""
+    s = mid.lower()
+    m = re.search(r'(\d+)x(\d+(?:\.\d+)?)b', s)
+    if m:
+        return float(m.group(1)) * float(m.group(2))
+    nums = [float(x) for x in re.findall(r'(?<![\d.])(\d+(?:\.\d+)?)b(?![a-z])', s) if float(x) <= 3000]
+    if nums:
+        return max(nums)
+    if re.search(r'ultra|opus|-pro|pro-|large|max|405|sonnet', s):
+        return 200.0
+    if re.search(r'mini|small|nano|lite|tiny|flash|haiku|instant|edge', s):
+        return 8.0
+    return 40.0
+
+def _muestra_repartida(lista, n):
+    """n elementos repartidos por toda la lista ya ordenada (así se prueban modelos grandes, medios y pequeños)."""
+    if len(lista) <= n:
+        return list(lista)
+    paso = (len(lista) - 1) / float(n - 1)
+    idx = sorted(set(int(round(i * paso)) for i in range(n)))
+    return [lista[i] for i in idx]
 
 
-@dataclass
-class APIConfig:
-    name: str  # "NVIDIA" | "OpenRouter"
-    base_url: str
-    api_key: str
-    enabled: bool = True
-    max_models: int = 3  # máx 3 modelos por API
+# ----------------------------------------------------------------------------------------------------------------
+# Comprobar una clave nueva: ¿vale? ¿qué modelos gratis tiene? ¿cuáles funcionan?
+# ----------------------------------------------------------------------------------------------------------------
+def _comprobar_clave(proveedor, clave):
+    """Devuelve (ok, detalle)."""
+    base = PROVEEDORES[proveedor]['base']
+    url = base + ('/auth/key' if proveedor == 'openrouter' else '/models')
+    est, cuerpo, _ = _http('GET', url, clave, timeout=25, extra=_extra_cabeceras(proveedor))
+    if est == 200:
+        return True, ''
+    if est in (401, 403):
+        return False, 'La clave no es válida (rechazada por %s).' % PROVEEDORES[proveedor]['nombre']
+    if est == 0:
+        return False, 'No se pudo conectar con %s.' % PROVEEDORES[proveedor]['nombre']
+    return False, 'Respuesta inesperada de %s (%s).' % (PROVEEDORES[proveedor]['nombre'], est)
 
-
-@dataclass
-class ChatbotConfig:
-    name: str = "Arxechat"
-    max_words: int = 5000
-    auto_reaction_probability: float = 0.15  # 15% reaccionar a mensaje usuario
-    file_gen_enabled: bool = True
-
-
-# ============================================================
-# ESTADO GLOBAL (en memoria, persistir en BD si se desea)
-# ============================================================
-_config = ChatbotConfig()
-_api_configs: List[APIConfig] = []
-_models: List[ModelInfo] = []
-_chat_history: List[Dict[str, Any]] = []  # mensajes completos
-_reactions: Dict[str, List[str]] = {}      # msg_id -> [emojis]
-_model_usage: Dict[str, Dict] = {}         # model_id -> {requests, tokens, errors}
-_lock = threading.RLock()
-
-
-# ============================================================
-# INICIALIZACIÓN / CONFIG
-# ============================================================
-def init_from_env():
-    """Lee variables de entorno y popula _api_configs y _models"""
-    global _api_configs, _models
-
-    # NVIDIA
-    nvidia_key = os.environ.get("NVIDIA_API_KEY", "").strip()
-    if nvidia_key:
-        _api_configs.append(APIConfig(
-            name="NVIDIA",
-            base_url="https://integrate.api.nvidia.com/v1",
-            api_key=nvidia_key,
-            enabled=True,
-            max_models=3
-        ))
-
-    # OpenRouter
-    or_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    if or_key:
-        _api_configs.append(APIConfig(
-            name="OpenRouter",
-            base_url="https://openrouter.ai/api/v1",
-            api_key=or_key,
-            enabled=True,
-            max_models=3
-        ))
-
-    # Descubrir modelos disponibles (solo gratuitos)
-    _discover_models()
-
-
-def _discover_models():
-    """Llama a /models de cada API, filtra gratuitos y clasifica en tiers"""
-    global _models
-    _models = []
-
-    for api in _api_configs:
-        if not api.enabled or not api.api_key:
+def _candidatos(proveedor, clave):
+    """Lista de dicts {modelo, tam, razonamiento} de modelos GRATIS de chat. Los de pago se descartan aquí."""
+    base = PROVEEDORES[proveedor]['base']
+    est, cuerpo, _ = _http('GET', base + '/models', clave if proveedor == 'nvidia' else None, timeout=40,
+                           extra=_extra_cabeceras(proveedor))
+    j = _json(cuerpo) if est == 200 else None
+    datos = (j or {}).get('data') if isinstance(j, dict) else None
+    res = []
+    if not isinstance(datos, list):
+        return res
+    for m in datos:
+        mid = m.get('id') if isinstance(m, dict) else None
+        if not isinstance(mid, str):
             continue
+        baja = mid.lower()
+        if proveedor == 'openrouter':
+            pr = m.get('pricing') or {}
+            try:
+                gratis = float(pr.get('prompt', 1)) == 0 and float(pr.get('completion', 1)) == 0
+            except Exception:
+                gratis = False
+            if not gratis:
+                continue
+            arq = m.get('architecture') or {}
+            salidas = arq.get('output_modalities') or []
+            if salidas and 'text' not in salidas:
+                continue
+            razon = 'reasoning' in (m.get('supported_parameters') or [])
+        else:
+            if any(k in baja for k in NO_CHAT):
+                continue
+            razon = False
+        res.append({'modelo': mid, 'tam': tam_modelo(mid), 'razonamiento': razon})
+    res.sort(key=lambda x: -x['tam'])
+    return res
 
+def _probar_modelo(proveedor, clave, modelo):
+    """Una llamada mínima. Devuelve 'ok', 'limitado' (existe pero sin cuota ahora), 'pago' o 'no'."""
+    base = PROVEEDORES[proveedor]['base']
+    est, cuerpo, _ = _http('POST', base + '/chat/completions', clave, {
+        'model': modelo, 'messages': [{'role': 'user', 'content': 'Responde solo: ok'}], 'max_tokens': 16,
+    }, timeout=45, extra=_extra_cabeceras(proveedor))
+    if est == 200:
+        j = _json(cuerpo) or {}
+        return 'ok' if j.get('choices') else 'no'
+    if est == 402:
+        return 'pago'
+    if est == 429:
+        return 'limitado'
+    return 'no'
+
+def validar_api(api_id):
+    """Corre en segundo plano tras añadir (o reprobar) una clave."""
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT usuario_id, proveedor, clave FROM arxbot_apis WHERE id = %s", (api_id,))
+        f = cur.fetchone()
+        cur.close()
+    finally:
+        conn.close()
+    if not f:
+        return
+    uid, proveedor = f['usuario_id'], f['proveedor']
+    clave = descifrar(f['clave'])
+    try:
+        if not clave:
+            _guardar_estado_api(api_id, 'error', 'No se pudo leer la clave guardada. Bórrala y vuelve a añadirla.')
+            return
+        ok, detalle = _comprobar_clave(proveedor, clave)
+        if not ok:
+            _guardar_estado_api(api_id, 'error', detalle)
+            return
+        cands = _candidatos(proveedor, clave)
+        if not cands:
+            _guardar_estado_api(api_id, 'sin_modelos', 'La clave es válida, pero no se encontraron modelos gratis.')
+            return
+        muestra = _muestra_repartida(cands, MAX_MODELOS_A_PROBAR)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            resultados = list(pool.map(lambda c: _probar_modelo(proveedor, clave, c['modelo']), muestra))
+        conn = _db()
         try:
-            headers = {"Authorization": f"Bearer {api.api_key}"}
-            resp = requests.get(f"{api.base_url}/models", headers=headers, timeout=10)
-            if resp.status_code != 200:
-                continue
-
-            data = resp.json()
-            models_data = data.get("data", data)  # OpenRouter usa 'data', NVIDIA similar
-
-            free_models = []
-            for m in models_data:
-                model_id = m.get("id") or m.get("name")
-                if not model_id:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM arxbot_modelos WHERE api_id = %s", (api_id,))
+            buenos = 0
+            for c, r in zip(muestra, resultados):
+                if r == 'pago':
                     continue
+                funciona = r in ('ok', 'limitado')
+                buenos += 1 if funciona else 0
+                agotado = (_ahora() + datetime.timedelta(minutes=10)) if r == 'limitado' else None
+                cur.execute("""INSERT INTO arxbot_modelos (api_id, modelo, tam, razonamiento, funciona, gratis, agotado_hasta)
+                               VALUES (%s, %s, %s, %s, %s, TRUE, %s)""",
+                            (api_id, c['modelo'], c['tam'], c['razonamiento'], funciona, agotado))
+            conn.commit()
+            cur.close()
+        finally:
+            conn.close()
+        if buenos:
+            _guardar_estado_api(api_id, 'ok', '%d de %d modelos gratis funcionan.' % (buenos, len(muestra)))
+        else:
+            _guardar_estado_api(api_id, 'sin_modelos', 'La clave es válida, pero ningún modelo gratis respondió.')
+    except Exception as e:
+        print('ArxBot: error validando la clave', api_id, repr(e), flush=True)
+        _guardar_estado_api(api_id, 'error', 'Error al comprobar la clave. Inténtalo de nuevo.')
+    finally:
+        recalcular_niveles(uid)
+        avisar(uid)
 
-                # Heurística: gratuito si pricing es 0 o "free" en nombre
-                pricing = m.get("pricing", {})
-                prompt_price = float(pricing.get("prompt", 0) or 0)
-                completion_price = float(pricing.get("completion", 0) or 0)
-                is_free = (prompt_price == 0 and completion_price == 0) or \
-                          "free" in model_id.lower() or \
-                          m.get("free", False)
+def _guardar_estado_api(api_id, estado, detalle):
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute("UPDATE arxbot_apis SET estado = %s, detalle = %s WHERE id = %s", (estado, detalle, api_id))
+        conn.commit()
+        cur.close()
+    finally:
+        conn.close()
 
-                if not is_free:
-                    continue
-
-                free_models.append({
-                    "id": model_id,
-                    "name": m.get("name", model_id),
-                    "provider": api.name.lower(),
-                    "context": m.get("context_length", 4096)
-                })
-
-            # Ordenar por context length (proxy de capacidad) y repartir en 3 tiers
-            free_models.sort(key=lambda x: x["context"], reverse=True)
-            n = len(free_models)
-            if n == 0:
-                continue
-
-            per_tier = max(1, n // 3)
-            for i, fm in enumerate(free_models):
-                if i < per_tier:
-                    tier = ModelTier.TIER_1
-                    effort = EffortLevel.HIGH
-                elif i < per_tier * 2:
-                    tier = ModelTier.TIER_2
-                    effort = EffortLevel.MEDIUM
-                else:
-                    tier = ModelTier.TIER_3
-                    effort = EffortLevel.LOW
-
-                _models.append(ModelInfo(
-                    id=fm["id"],
-                    name=fm["name"],
-                    provider=fm["provider"],
-                    tier=tier,
-                    effort=effort,
-                    is_free=True
-                ))
-
-        except Exception as e:
-            print(f"[ArxBot] Error descubriendo modelos de {api.name}: {e}")
-
-
-def get_config() -> ChatbotConfig:
-    with _lock:
-        return _config
+def recalcular_niveles(uid):
+    """Reparte todos los modelos que funcionan de esta persona en 3 niveles por tamaño (1 = los más grandes)."""
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""SELECT m.api_id, m.modelo, m.tam FROM arxbot_modelos m JOIN arxbot_apis a ON a.id = m.api_id
+                       WHERE a.usuario_id = %s AND a.estado = 'ok' AND m.funciona AND m.gratis
+                       ORDER BY m.tam DESC, m.modelo""", (uid,))
+        filas = cur.fetchall()
+        cur.execute("""UPDATE arxbot_modelos SET nivel = NULL WHERE api_id IN (SELECT id FROM arxbot_apis WHERE usuario_id = %s)""", (uid,))
+        n = len(filas)
+        for i, f in enumerate(filas):
+            nivel = min(NIVELES, (i * NIVELES) // n + 1)
+            cur.execute("UPDATE arxbot_modelos SET nivel = %s WHERE api_id = %s AND modelo = %s", (nivel, f['api_id'], f['modelo']))
+        conn.commit()
+        cur.close()
+    finally:
+        conn.close()
 
 
-def update_config(**kwargs):
-    with _lock:
-        for k, v in kwargs.items():
-            if hasattr(_config, k):
-                setattr(_config, k, v)
+# ----------------------------------------------------------------------------------------------------------------
+# Estado que ve la persona
+# ----------------------------------------------------------------------------------------------------------------
+def _config(cur, uid):
+    cur.execute("SELECT esfuerzo, nivel, limite_palabras FROM arxbot_config WHERE usuario_id = %s", (uid,))
+    f = cur.fetchone()
+    if not f:
+        return {'esfuerzo': 'medio', 'nivel': 1, 'limite_palabras': LIMITE_PALABRAS_DEFECTO}
+    return {'esfuerzo': f['esfuerzo'] if f['esfuerzo'] in ESFUERZOS else 'medio',
+            'nivel': f['nivel'] if f['nivel'] in (1, 2, 3) else 1,
+            'limite_palabras': f['limite_palabras'] or LIMITE_PALABRAS_DEFECTO}
+
+def _mensajes_memoria(cur, uid):
+    """Mensajes de la conversación que cuentan como memoria (los posteriores a la última vez que se vació el chat)."""
+    ck = clave_chat(uid)
+    cur.execute("""SELECT m.id, m.emisor, m.texto FROM mensajes m WHERE m.clave_chat = %s
+                   AND m.fecha > COALESCE((SELECT vaciado_en FROM chat_vaciado WHERE clave_chat = %s AND usuario_id = %s), '-infinity'::timestamp)
+                   ORDER BY m.fecha, m.id""", (ck, ck, uid))
+    return cur.fetchall()
+
+def palabras_usadas(cur, uid):
+    return sum(contar_palabras(f['texto']) for f in _mensajes_memoria(cur, uid))
+
+def estado(uid):
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cfg = _config(cur, uid)
+        cur.execute("SELECT id, proveedor, sufijo, estado, detalle FROM arxbot_apis WHERE usuario_id = %s ORDER BY id", (uid,))
+        apis = cur.fetchall()
+        cur.execute("""SELECT m.api_id, m.modelo, m.nivel, m.funciona, m.agotado_hasta FROM arxbot_modelos m
+                       JOIN arxbot_apis a ON a.id = m.api_id WHERE a.usuario_id = %s""", (uid,))
+        modelos = cur.fetchall()
+        usadas = palabras_usadas(cur, uid)
+        ck = clave_chat(uid)
+        cur.execute("""SELECT COUNT(*) AS n FROM mensajes WHERE clave_chat = %s AND emisor = %s AND leido = 0
+                       AND fecha > COALESCE((SELECT vaciado_en FROM chat_vaciado WHERE clave_chat = %s AND usuario_id = %s), '-infinity'::timestamp)""",
+                    (ck, BOT_ID, ck, uid))
+        sin_leer = cur.fetchone()['n']
+        cur.close()
+    finally:
+        conn.close()
+    ahora = _ahora()
+    lista_apis = []
+    for a in apis:
+        ms = [m for m in modelos if m['api_id'] == a['id']]
+        lista_apis.append({'id': a['id'], 'proveedor': a['proveedor'], 'nombre': PROVEEDORES.get(a['proveedor'], {}).get('nombre', a['proveedor']),
+                           'sufijo': a['sufijo'], 'estado': a['estado'], 'detalle': a['detalle'] or '',
+                           'modelos_ok': len([m for m in ms if m['funciona']]), 'modelos_total': len(ms)})
+    niveles = []
+    for n in range(1, NIVELES + 1):
+        ms = [m for m in modelos if m['nivel'] == n]
+        libres = [m for m in ms if not m['agotado_hasta'] or m['agotado_hasta'] <= ahora]
+        if not ms:
+            motivo = 'sin_modelos'
+        elif not libres:
+            motivo = 'agotado'
+        else:
+            motivo = ''
+        proximo = min((m['agotado_hasta'] for m in ms if m['agotado_hasta']), default=None) if ms and not libres else None
+        niveles.append({'nivel': n, 'modelos': len(ms), 'disponible': bool(libres), 'motivo': motivo, 'hasta': _iso(proximo)})
+    return {'apis': lista_apis, 'niveles': niveles, 'esfuerzo': cfg['esfuerzo'], 'nivel': cfg['nivel'],
+            'limite_palabras': cfg['limite_palabras'], 'palabras_usadas': usadas,
+            'ocupado': (uid in _ocupados), 'sin_leer': sin_leer, 'ultimo_modelo': _ultimo_modelo.get(uid, ''),
+            'max_apis': MAX_APIS_POR_PROVEEDOR}
+
+def avisar(uid):
+    try:
+        _ctx['socketio'].emit('arxbot_estado_cambio', estado(uid), room=uid)
+    except Exception as e:
+        print('ArxBot: no se pudo avisar del estado:', repr(e), flush=True)
 
 
-def get_api_configs() -> List[Dict]:
-    with _lock:
-        return [asdict(a) for a in _api_configs]
+# ----------------------------------------------------------------------------------------------------------------
+# Hablar con la IA
+# ----------------------------------------------------------------------------------------------------------------
+def _prompt_sistema(esfuerzo):
+    hoy = _ahora().strftime('%d/%m/%Y')
+    p = ("Te llamas ArxBot. Eres el asistente de inteligencia artificial integrado en Arxechat, una aplicación de chat. "
+         "Si alguien te pregunta cómo te llamas o quién eres, di que eres ArxBot, el asistente de Arxechat. "
+         "Responde en el idioma de la persona (por defecto, español), de forma clara y natural, como en un chat. "
+         "No uses HTML. Hoy es %s.\n"
+         "Puedes reaccionar al último mensaje de la persona con un emoji escribiendo al principio de tu respuesta la etiqueta "
+         "[[reaccion:👍]] (cambia el emoji). Hazlo solo cuando de verdad encaje, no en todos los mensajes.\n"
+         "Si te piden un archivo (código, texto, csv, json, html, markdown...), créalo con un bloque como este, un bloque por archivo:\n"
+         "```archivo:nombre.ext\ncontenido del archivo\n```\n"
+         "El nombre no lleva carpetas. Fuera de esos bloques explica brevemente lo que has hecho.") % hoy
+    if esfuerzo == 'bajo':
+        p += "\nSé breve y directo."
+    elif esfuerzo == 'alto':
+        p += "\nRazona con cuidado, paso a paso, y da respuestas completas y detalladas."
+    return p
 
+def _construir_mensajes(uid, esfuerzo):
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        filas = _mensajes_memoria(cur, uid)
+        cur.close()
+    finally:
+        conn.close()
+    msgs = []
+    for f in filas:
+        rol = 'assistant' if f['emisor'] == BOT_ID else 'user'
+        t = texto_plano(f['texto']).strip()
+        if not t:
+            continue
+        if msgs and msgs[-1]['role'] == rol:
+            msgs[-1]['content'] += '\n' + t
+        else:
+            msgs.append({'role': rol, 'content': t})
+    while msgs and msgs[0]['role'] != 'user':
+        msgs.pop(0)
+    return [{'role': 'system', 'content': _prompt_sistema(esfuerzo)}] + msgs
 
-def add_api_config(name: str, base_url: str, api_key: str) -> bool:
-    """Añade nueva API (máx 3 por proveedor)"""
-    with _lock:
-        count = sum(1 for a in _api_configs if a.name.lower() == name.lower())
-        if count >= 3:
-            return False
-        _api_configs.append(APIConfig(name=name, base_url=base_url, api_key=api_key))
-        _discover_models()
-        return True
+def _candidatos_para(uid, nivel_inicial):
+    """Modelos por orden de uso: primero los del nivel elegido, luego los de los niveles siguientes (2 -> 3).
+    Se saltan los agotados. Cada elemento: dict con api_id, proveedor, clave, modelo, nivel, razonamiento."""
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""SELECT m.api_id, m.modelo, m.nivel, m.razonamiento, m.tam, a.proveedor, a.clave
+                       FROM arxbot_modelos m JOIN arxbot_apis a ON a.id = m.api_id
+                       WHERE a.usuario_id = %s AND a.estado = 'ok' AND m.funciona AND m.gratis AND m.nivel IS NOT NULL
+                         AND m.nivel >= %s AND (m.agotado_hasta IS NULL OR m.agotado_hasta <= %s)
+                       ORDER BY m.nivel, m.tam DESC, m.api_id""", (uid, nivel_inicial, _ahora()))
+        filas = cur.fetchall()
+        cur.close()
+    finally:
+        conn.close()
+    return filas
 
+def _marcar_agotado(api_id, modelo, hasta, funciona=None):
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        if funciona is False:
+            cur.execute("UPDATE arxbot_modelos SET funciona = FALSE WHERE api_id = %s AND modelo = %s", (api_id, modelo))
+        elif funciona is None and hasta is None:
+            pass
+        else:
+            cur.execute("UPDATE arxbot_modelos SET agotado_hasta = %s WHERE api_id = %s AND modelo = %s", (hasta, api_id, modelo))
+        conn.commit()
+        cur.close()
+    finally:
+        conn.close()
 
-def remove_api_config(name: str, index: int = 0):
-    with _lock:
-        matches = [i for i, a in enumerate(_api_configs) if a.name.lower() == name.lower()]
-        if index < len(matches):
-            _api_configs.pop(matches[index])
-            _discover_models()
+def _llamar_modelo(c, msgs, esfuerzo):
+    """Una llamada de chat. Devuelve (texto|None, motivo_fallo). Gestiona por sí misma el marcado de cuotas."""
+    base = PROVEEDORES[c['proveedor']]['base']
+    clave = descifrar(c['clave'])
+    if not clave:
+        return None, 'clave'
+    cuerpo = {'model': c['modelo'], 'messages': msgs, 'max_tokens': MAX_TOKENS_POR_ESFUERZO[esfuerzo], 'temperature': 0.7}
+    if c['proveedor'] == 'openrouter' and c['razonamiento']:
+        cuerpo['reasoning'] = {'effort': {'bajo': 'low', 'medio': 'medium', 'alto': 'high'}[esfuerzo]}
+    est, resp, cab = _http('POST', base + '/chat/completions', clave, cuerpo, timeout=TIMEOUT_LLAMADA, extra=_extra_cabeceras(c['proveedor']))
+    if est == 200:
+        j = _json(resp) or {}
+        try:
+            t = j['choices'][0]['message'].get('content')
+        except Exception:
+            t = None
+        if isinstance(t, str) and t.strip():
+            return t.strip(), ''
+        _marcar_agotado(c['api_id'], c['modelo'], _ahora() + datetime.timedelta(minutes=5))
+        return None, 'vacio'
+    baja = (resp or '').lower()
+    if est == 402:
+        _marcar_agotado(c['api_id'], c['modelo'], None, funciona=False)   # de pago: no se vuelve a usar
+        return None, 'pago'
+    if est == 429 or (est == 403 and ('quota' in baja or 'credit' in baja or 'limit' in baja)):
+        if any(k in baja for k in ('per day', 'daily', 'quota', 'credit', 'free-models-per-day')):
+            hasta = _medianoche_utc()
+        else:
+            try:
+                espera = min(300, max(20, int(float(cab.get('Retry-After', 60)))))
+            except Exception:
+                espera = 60
+            hasta = _ahora() + datetime.timedelta(seconds=espera)
+        _marcar_agotado(c['api_id'], c['modelo'], hasta)
+        return None, 'cuota'
+    if est in (401, 403):
+        _guardar_estado_api(c['api_id'], 'error', 'La clave fue rechazada. Bórrala y añádela otra vez.')
+        return None, 'clave'
+    if est in (400, 404, 422):
+        _marcar_agotado(c['api_id'], c['modelo'], None, funciona=False)
+        return None, 'modelo'
+    _marcar_agotado(c['api_id'], c['modelo'], _ahora() + datetime.timedelta(minutes=5))
+    return None, 'error'
 
-
-def get_models_by_tier(tier: ModelTier) -> List[ModelInfo]:
-    with _lock:
-        return [m for m in _models if m.tier == tier and not m.quota_exhausted]
-
-
-def get_all_models() -> List[Dict]:
-    with _lock:
-        return [asdict(m) for m in _models]
-
-
-def set_model_quota_exhausted(model_id: str, exhausted: bool = True):
-    with _lock:
-        for m in _models:
-            if m.id == model_id:
-                m.quota_exhausted = exhausted
-                break
-
-
-def record_model_usage(model_id: str, tokens: int = 0, error: bool = False):
-    with _lock:
-        if model_id not in _model_usage:
-            _model_usage[model_id] = {"requests": 0, "tokens": 0, "errors": 0}
-        _model_usage[model_id]["requests"] += 1
-        _model_usage[model_id]["tokens"] += tokens
-        if error:
-            _model_usage[model_id]["errors"] += 1
-
-
-# ============================================================
-# SELECCIÓN DE MODELO CON FALLBACK
-# ============================================================
-def select_best_model(preferred_tier: ModelTier = ModelTier.TIER_1,
-                       preferred_effort: EffortLevel = EffortLevel.MEDIUM) -> Optional[ModelInfo]:
-    """
-    Selecciona el mejor modelo disponible:
-    1. Tier preferido, effort preferido
-    2. Tier preferido, otro effort
-    3. Tier siguiente, effort preferido
-    4. Tier siguiente, otro effort
-    5. Tier 3, cualquier effort
-    """
-    with _lock:
-        tiers_order = [preferred_tier]
-        if preferred_tier != ModelTier.TIER_2:
-            tiers_order.append(ModelTier.TIER_2)
-        tiers_order.append(ModelTier.TIER_3)
-
-        efforts_order = [preferred_effort]
-        for e in EffortLevel:
-            if e not in efforts_order:
-                efforts_order.append(e)
-
-        for tier in tiers_order:
-            for effort in efforts_order:
-                candidates = [m for m in _models
-                              if m.tier == tier and m.effort == effort
-                              and not m.quota_exhausted and m.error_count < 3]
-                if candidates:
-                    # Round-robin simple: el menos usado recientemente
-                    candidates.sort(key=lambda m: m.last_used)
-                    return candidates[0]
-
-    return None
-
-
-def mark_model_used(model_id: str):
-    with _lock:
-        for m in _models:
-            if m.id == model_id:
-                m.last_used = time.time()
-                break
-
-
-# ============================================================
-# LLAMADA A LA API (con reintentos y fallback automático)
-# ============================================================
-def call_model(model: ModelInfo, messages: List[Dict], **kwargs) -> Dict:
-    """Llama al modelo; si falla por cuota, marca exhausted y lanza excepción para fallback"""
-    api = next((a for a in _api_configs if a.name.lower() == model.provider), None)
-    if not api:
-        raise ValueError(f"API no encontrada para {model.provider}")
-
-    headers = {
-        "Authorization": f"Bearer {api.api_key}",
-        "Content-Type": "application/json"
-    }
-
-    payload = {
-        "model": model.id,
-        "messages": messages,
-        "temperature": kwargs.get("temperature", 0.7),
-        "max_tokens": kwargs.get("max_tokens", 2048),
-    }
-
-    # Esfuerzo: algunos proveedores usan 'reasoning_effort' o parámetros extra
-    if model.effort == EffortLevel.HIGH:
-        payload["max_tokens"] = kwargs.get("max_tokens", 4096)
-    elif model.effort == EffortLevel.LOW:
-        payload["max_tokens"] = min(kwargs.get("max_tokens", 2048), 1024)
-
-    resp = requests.post(f"{api.base_url}/chat/completions",
-                         headers=headers, json=payload, timeout=60)
-
-    if resp.status_code == 429:
-        # Cuota agotada
-        set_model_quota_exhausted(model.id, True)
-        raise RuntimeError("QUOTA_EXHAUSTED")
-
-    if resp.status_code >= 400:
-        with _lock:
-            for m in _models:
-                if m.id == model.id:
-                    m.error_count += 1
-                    break
-        raise RuntimeError(f"API_ERROR_{resp.status_code}: {resp.text[:200]}")
-
-    data = resp.json()
-    content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-    usage = data.get("usage", {})
-    total_tokens = usage.get("total_tokens", 0)
-
-    record_model_usage(model.id, tokens=total_tokens)
-    mark_model_used(model.id)
-
-    return {
-        "content": content,
-        "model": model.id,
-        "provider": model.provider,
-        "tier": model.tier.value,
-        "effort": model.effort.value,
-        "tokens": total_tokens
-    }
-
-
-def generate_response(user_message: str,
-                       preferred_tier: ModelTier = ModelTier.TIER_1,
-                       preferred_effort: EffortLevel = EffortLevel.MEDIUM) -> Dict:
-    """
-    Genera respuesta con fallback automático entre modelos/tiers.
-    Devuelve dict con contenido, modelo usado, metadatos.
-    """
-    # Construir mensajes con historial (últimos N que quepan en contexto)
-    history = get_recent_history(max_tokens=8000)
-    messages = history + [{"role": "user", "content": user_message}]
-
-    max_attempts = 9  # 3 tiers × 3 modelos máx
-    attempts = 0
-    last_error = None
-
-    while attempts < max_attempts:
-        model = select_best_model(preferred_tier, preferred_effort)
-        if not model:
+def generar_respuesta(uid):
+    """Devuelve (texto, 'proveedor · modelo') o (None, motivo)."""
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cfg = _config(cur, uid)
+        cur.close()
+    finally:
+        conn.close()
+    msgs = _construir_mensajes(uid, cfg['esfuerzo'])
+    if len(msgs) < 2:
+        return None, 'vacio'
+    probados = set()
+    hubo_cuota = False
+    for _ in range(40):
+        cands = [c for c in _candidatos_para(uid, cfg['nivel']) if (c['api_id'], c['modelo']) not in probados]
+        if not cands:
             break
-
+        c = cands[0]
+        probados.add((c['api_id'], c['modelo']))
+        _ctx['socketio'].emit('arxbot_pensando', {'activo': True, 'modelo': '%s · %s' % (PROVEEDORES[c['proveedor']]['nombre'], c['modelo']), 'nivel': c['nivel']}, room=uid)
+        texto, motivo = _llamar_modelo(c, msgs, cfg['esfuerzo'])
+        if texto:
+            _ultimo_modelo[uid] = '%s · %s' % (PROVEEDORES[c['proveedor']]['nombre'], c['modelo'])
+            return texto, _ultimo_modelo[uid]
+        if motivo == 'cuota':
+            hubo_cuota = True
+    if not hubo_cuota:
+        # ¿no hay candidatos porque todos están agotados (cuota) o porque no hay modelos?
+        conn = _db()
         try:
-            result = call_model(model, messages)
-            result["fallback_used"] = attempts > 0
-            return result
-        except RuntimeError as e:
-            last_error = str(e)
-            if "QUOTA_EXHAUSTED" in str(e):
-                # El modelo ya marcado exhausted; select_best_model no lo volverá a elegir
-                attempts += 1
-                continue
-            elif "API_ERROR" in str(e):
-                attempts += 1
-                continue
+            cur = conn.cursor()
+            cur.execute("""SELECT 1 FROM arxbot_modelos m JOIN arxbot_apis a ON a.id = m.api_id
+                           WHERE a.usuario_id = %s AND a.estado = 'ok' AND m.funciona AND m.gratis AND m.nivel IS NOT NULL LIMIT 1""", (uid,))
+            hubo_cuota = cur.fetchone() is not None
+            cur.close()
+        finally:
+            conn.close()
+    return None, ('cuota' if hubo_cuota else 'sin_modelos')
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Convertir la respuesta de la IA en mensajes del chat (texto, reacción, archivos)
+# ----------------------------------------------------------------------------------------------------------------
+RE_REACCION = re.compile(r'\[\[\s*reacci[oó]n\s*:\s*([^\]\s]{1,8})\s*\]\]', re.I)
+RE_ARCHIVO = re.compile(r'```archivo:([^\n`]{1,100})\n(.*?)```', re.S)
+EXT_OK = {'txt': 'text/plain', 'md': 'text/markdown', 'csv': 'text/csv', 'json': 'application/json', 'html': 'text/html',
+          'css': 'text/css', 'js': 'text/javascript', 'py': 'text/x-python', 'ts': 'text/plain', 'java': 'text/plain',
+          'c': 'text/plain', 'cpp': 'text/plain', 'h': 'text/plain', 'xml': 'application/xml', 'yaml': 'text/plain',
+          'yml': 'text/plain', 'sql': 'text/plain', 'sh': 'text/plain', 'ini': 'text/plain', 'log': 'text/plain',
+          'svg': 'image/svg+xml', 'tex': 'text/plain', 'bat': 'text/plain', 'ino': 'text/plain', 'lua': 'text/plain'}
+
+def _nombre_archivo(n):
+    n = os.path.basename(n.strip().replace('\\', '/'))
+    n = re.sub(r'[^A-Za-z0-9._ -]', '_', n)[:80].strip('. ') or 'archivo.txt'
+    if '.' not in n or n.rsplit('.', 1)[1].lower() not in EXT_OK:
+        n += '.txt'
+    return n
+
+def _emoji_valido(e):
+    return bool(e) and len(e) <= 8 and not re.search(r'[A-Za-z0-9<>&"\']', e)
+
+def _texto_a_html(t):
+    return html.escape(t, quote=False).replace('\n', '<br>')
+
+def _insertar_mensaje_bot(uid, texto, archivo_id=None):
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""INSERT INTO mensajes (clave_chat, emisor, receptor, texto, nombreEmisor, es_grupo, leido)
+                       VALUES (%s, %s, %s, %s, %s, 0, 0) RETURNING id, fecha""",
+                    (clave_chat(uid), BOT_ID, uid, texto, BOT_NOMBRE))
+        f = cur.fetchone()
+        if archivo_id:
+            cur.execute("UPDATE mensajes SET archivo_id = %s WHERE id = %s", (archivo_id, f['id']))
+        conn.commit()
+        cur.close()
+    finally:
+        conn.close()
+    msg = {'id': f['id'], 'clave_chat': clave_chat(uid), 'emisor': BOT_ID, 'receptor': uid, 'texto': texto,
+           'nombreEmisor': BOT_NOMBRE, 'esGrupo': 0, 'fecha': _iso(f['fecha'])}
+    _ctx['socketio'].emit('recibir_mensaje', msg, room=uid)
+    return msg
+
+def publicar_respuesta(uid, texto_ia, id_mensaje_usuario):
+    reaccion = None
+    m = RE_REACCION.search(texto_ia)
+    if m:
+        reaccion = m.group(1)
+        texto_ia = RE_REACCION.sub('', texto_ia, count=1)
+    archivos = []
+    def sustituir(mm):
+        if len(archivos) < MAX_ARCHIVOS_POR_RESPUESTA:
+            archivos.append((_nombre_archivo(mm.group(1)), mm.group(2)))
+        return ''
+    texto_ia = RE_ARCHIVO.sub(sustituir, texto_ia).strip()
+    if reaccion and _emoji_valido(reaccion) and id_mensaje_usuario:
+        try:
+            _ctx['poner_reaccion'](id_mensaje_usuario, BOT_ID, reaccion)
+        except Exception as e:
+            print('ArxBot: no se pudo reaccionar:', repr(e), flush=True)
+    if texto_ia:
+        _insertar_mensaje_bot(uid, _texto_a_html(texto_ia))
+    elif archivos:
+        _insertar_mensaje_bot(uid, _texto_a_html('Aquí tienes.'))
+    for nombre, contenido in archivos:
+        datos = contenido.strip('\n').encode('utf-8')[:MAX_BYTES_ARCHIVO_IA]
+        mime = EXT_OK.get(nombre.rsplit('.', 1)[1].lower(), 'text/plain')
+        conn = _db()
+        try:
+            cur = conn.cursor()
+            aid = _ctx['registrar_archivo'](cur, uid, mime, nombre, datos)
+            conn.commit()
+            cur.close()
+        finally:
+            conn.close()
+        enlace = '📁 <a href="%s" download="%s" style="color:var(--link-color); text-decoration:underline; font-weight:bold;">%s</a>' % (
+            _ctx['url_archivo'](aid), html.escape(nombre, quote=True), html.escape(nombre, quote=False))
+        _insertar_mensaje_bot(uid, enlace, archivo_id=aid)
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Mensaje de una persona para ArxBot (lo llama app.py desde _procesar_mensaje_nuevo)
+# ----------------------------------------------------------------------------------------------------------------
+def _rechazar(sid, data, motivo, texto):
+    _ctx['socketio'].emit('arxbot_rechazado', {'tempId': data.get('tempId'), 'motivo': motivo, 'mensaje': texto}, room=sid)
+
+def mensaje_de_usuario(data, sid):
+    uid = data.get('emisor')
+    texto = data.get('texto')
+    if not sid or _ctx['sid_a_usuario'].get(sid) != uid or not isinstance(texto, str) or not texto.strip():
+        return
+    if len(texto) > MAX_CARACTERES_MENSAJE:
+        _rechazar(sid, data, 'largo', 'El mensaje es demasiado largo para ArxBot.')
+        return
+    conn = _db()
+    try:
+        cur = conn.cursor()
+        cfg = _config(cur, uid)
+        usadas = palabras_usadas(cur, uid)
+        cur.close()
+    finally:
+        conn.close()
+    if usadas + contar_palabras(texto) > cfg['limite_palabras']:
+        _rechazar(sid, data, 'memoria', 'La memoria de ArxBot está llena (%d de %d palabras). Borra mensajes del chat (los tuyos o los de ArxBot) o sube el límite en Ajustes → ArxBot.' % (usadas, cfg['limite_palabras']))
+        return
+    with _ocupados_lock:
+        if uid in _ocupados:
+            _rechazar(sid, data, 'ocupado', 'ArxBot aún está contestando. Espera a que termine.')
+            return
+        _ocupados.add(uid)
+    try:
+        conn = _db()
+        try:
+            cur = conn.cursor()
+            cur.execute("""INSERT INTO mensajes (clave_chat, emisor, receptor, texto, nombreEmisor, es_grupo, leido, visto_en_pantalla,
+                                                 responde_a_id, responde_a_texto, responde_a_nombre, responde_a_emisor_id)
+                           VALUES (%s, %s, %s, %s, %s, 0, 1, TRUE, %s, %s, %s, %s) RETURNING id, fecha""",
+                        (clave_chat(uid), uid, BOT_ID, texto, data.get('nombreEmisor') or '', data.get('respondeAId'),
+                         data.get('respondeATexto'), data.get('respondeANombre'), data.get('respondeAEmisorId')))
+            f = cur.fetchone()
+            ma = re.search(r'/archivo/(\d+)\.', texto) if (texto.startswith('<img') or texto.startswith('📁 <a')) else None
+            if ma:
+                cur.execute("UPDATE mensajes SET archivo_id = %s WHERE id = %s", (int(ma.group(1)), f['id']))
+            conn.commit()
+            cur.close()
+        finally:
+            conn.close()
+    except Exception:
+        with _ocupados_lock:
+            _ocupados.discard(uid)
+        raise
+    msg = {'id': f['id'], 'clave_chat': clave_chat(uid), 'emisor': uid, 'receptor': BOT_ID, 'texto': texto,
+           'nombreEmisor': data.get('nombreEmisor'), 'esGrupo': 0, 'fecha': _iso(f['fecha']), 'tempId': data.get('tempId'),
+           'responde_a_id': data.get('respondeAId'), 'responde_a_texto': data.get('respondeATexto'),
+           'responde_a_nombre': data.get('respondeANombre'), 'responde_a_emisor_id': data.get('respondeAEmisorId'),
+           'visto_en_pantalla': True}
+    _ctx['socketio'].emit('recibir_mensaje', msg, room=uid)
+    _ctx['socketio'].emit('mensaje_visto', {'mensaje_id': f['id']}, room=uid)
+    threading.Thread(target=_responder, args=(uid, f['id']), daemon=True).start()
+
+def _responder(uid, id_mensaje_usuario):
+    try:
+        avisar(uid)
+        _ctx['socketio'].emit('arxbot_pensando', {'activo': True, 'modelo': '', 'nivel': 0}, room=uid)
+        texto, info = generar_respuesta(uid)
+        if texto:
+            publicar_respuesta(uid, texto, id_mensaje_usuario)
+        else:
+            if info == 'sin_modelos':
+                aviso = 'No tengo ningún modelo disponible. Añade una clave de API en Ajustes → ArxBot.'
+            elif info == 'cuota':
+                aviso = 'Cuota agotada: se ha gastado el uso gratis de todos los modelos. Vuelve mañana (se reinicia a medianoche UTC).'
             else:
-                raise
-
-    # Si llegamos aquí, todos fallaron
-    return {
-        "content": f"⚠️ Todos los modelos disponibles han fallado o agotado cuota. Último error: {last_error}",
-        "model": None,
-        "provider": None,
-        "tier": None,
-        "effort": None,
-        "tokens": 0,
-        "error": True
-    }
+                aviso = 'No he podido contestar ahora. Inténtalo de nuevo.'
+            _ctx['socketio'].emit('arxbot_aviso', {'mensaje': aviso}, room=uid)
+    except Exception as e:
+        print('ArxBot: error al responder:', repr(e), flush=True)
+        _ctx['socketio'].emit('arxbot_aviso', {'mensaje': 'Error al contestar. Inténtalo de nuevo.'}, room=uid)
+    finally:
+        with _ocupados_lock:
+            _ocupados.discard(uid)
+        _ctx['socketio'].emit('arxbot_pensando', {'activo': False}, room=uid)
+        avisar(uid)
 
 
-# ============================================================
-# HISTORIAL Y MEMORIA
-# ============================================================
-def add_message(role: str, content: str, msg_id: Optional[str] = None,
-                model_info: Optional[Dict] = None, metadata: Optional[Dict] = None) -> str:
-    """Añade mensaje al historial, aplica límite de palabras"""
-    import uuid
-    if msg_id is None:
-        msg_id = str(uuid.uuid4())[:8]
+# ----------------------------------------------------------------------------------------------------------------
+# Eventos de Socket.IO (ajustes de ArxBot)
+# ----------------------------------------------------------------------------------------------------------------
+def _autorizado(data, sid):
+    uid = (data or {}).get('usuario_id')
+    return uid if uid and _ctx['sid_a_usuario'].get(sid) == uid else None
 
-    msg = {
-        "id": msg_id,
-        "role": role,  # "user" | "assistant" | "system"
-        "content": content,
-        "timestamp": time.time(),
-        "model": model_info,
-        "metadata": metadata or {}
-    }
+def _registrar_eventos(socketio):
+    from flask import request
 
-    with _lock:
-        _chat_history.append(msg)
-        _enforce_word_limit()
+    def ev_estado(data):
+        uid = _autorizado(data, request.sid)
+        return {'ok': True, 'estado': estado(uid)} if uid else {'ok': False}
 
-    return msg_id
+    def ev_agregar(data):
+        uid = _autorizado(data, request.sid)
+        if not uid:
+            return {'ok': False, 'mensaje': 'No autorizado.'}
+        proveedor = (data.get('proveedor') or '').strip().lower()
+        clave = (data.get('clave') or '').strip()
+        if proveedor not in PROVEEDORES:
+            return {'ok': False, 'mensaje': 'Proveedor no válido.'}
+        if not (10 <= len(clave) <= 400) or re.search(r'\s', clave):
+            return {'ok': False, 'mensaje': 'La clave no parece válida (sin espacios, entre 10 y 400 caracteres).'}
+        conn = _db()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT clave FROM arxbot_apis WHERE usuario_id = %s AND proveedor = %s", (uid, proveedor))
+            existentes = cur.fetchall()
+            if len(existentes) >= MAX_APIS_POR_PROVEEDOR:
+                return {'ok': False, 'mensaje': 'Ya tienes %d claves de %s (es el máximo). Borra una para añadir otra.' % (MAX_APIS_POR_PROVEEDOR, PROVEEDORES[proveedor]['nombre'])}
+            if any(descifrar(e['clave']) == clave for e in existentes):
+                return {'ok': False, 'mensaje': 'Esa clave ya está añadida.'}
+            cur.execute("INSERT INTO arxbot_apis (usuario_id, proveedor, clave, sufijo, estado, detalle) VALUES (%s, %s, %s, %s, 'validando', 'Comprobando la clave y los modelos gratis...') RETURNING id",
+                        (uid, proveedor, cifrar(clave), clave[-4:]))
+            api_id = cur.fetchone()['id']
+            conn.commit()
+            cur.close()
+        finally:
+            conn.close()
+        threading.Thread(target=validar_api, args=(api_id,), daemon=True).start()
+        return {'ok': True, 'api_id': api_id, 'estado': estado(uid)}
 
+    def ev_quitar(data):
+        uid = _autorizado(data, request.sid)
+        if not uid:
+            return {'ok': False}
+        conn = _db()
+        try:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM arxbot_apis WHERE id = %s AND usuario_id = %s", (data.get('api_id'), uid))
+            conn.commit()
+            cur.close()
+        finally:
+            conn.close()
+        recalcular_niveles(uid)
+        return {'ok': True, 'estado': estado(uid)}
 
-def _enforce_word_limit():
-    """Elimina mensajes más antiguos hasta estar bajo max_words"""
-    limit = _config.max_words
-    total = sum(len(m["content"].split()) for m in _chat_history)
+    def ev_reprobar(data):
+        uid = _autorizado(data, request.sid)
+        if not uid:
+            return {'ok': False}
+        conn = _db()
+        try:
+            cur = conn.cursor()
+            cur.execute("UPDATE arxbot_apis SET estado = 'validando', detalle = 'Comprobando la clave y los modelos gratis...' WHERE id = %s AND usuario_id = %s RETURNING id",
+                        (data.get('api_id'), uid))
+            f = cur.fetchone()
+            conn.commit()
+            cur.close()
+        finally:
+            conn.close()
+        if not f:
+            return {'ok': False}
+        threading.Thread(target=validar_api, args=(f['id'],), daemon=True).start()
+        return {'ok': True, 'estado': estado(uid)}
 
-    while total > limit and len(_chat_history) > 1:
-        removed = _chat_history.pop(0)
-        total -= len(removed["content"].split())
+    def ev_config(data):
+        uid = _autorizado(data, request.sid)
+        if not uid:
+            return {'ok': False}
+        conn = _db()
+        try:
+            cur = conn.cursor()
+            cfg = _config(cur, uid)
+            if data.get('esfuerzo') in ESFUERZOS:
+                cfg['esfuerzo'] = data['esfuerzo']
+            if data.get('nivel') in (1, 2, 3):
+                cfg['nivel'] = data['nivel']
+            if isinstance(data.get('limite_palabras'), int) and not isinstance(data.get('limite_palabras'), bool):
+                cfg['limite_palabras'] = max(LIMITE_PALABRAS_MIN, min(LIMITE_PALABRAS_MAX, data['limite_palabras']))
+            cur.execute("""INSERT INTO arxbot_config (usuario_id, esfuerzo, nivel, limite_palabras) VALUES (%s, %s, %s, %s)
+                           ON CONFLICT (usuario_id) DO UPDATE SET esfuerzo = EXCLUDED.esfuerzo, nivel = EXCLUDED.nivel, limite_palabras = EXCLUDED.limite_palabras""",
+                        (uid, cfg['esfuerzo'], cfg['nivel'], cfg['limite_palabras']))
+            conn.commit()
+            cur.close()
+        finally:
+            conn.close()
+        return {'ok': True, 'estado': estado(uid)}
 
-
-def get_recent_history(max_tokens: int = 8000) -> List[Dict]:
-    """Devuelve historial formateado para API (role, content) que quepa en max_tokens aprox"""
-    with _lock:
-        # Estimación burda: 1 token ≈ 0.75 palabras en español
-        max_words = int(max_tokens * 0.75)
-        result = []
-        words = 0
-        for msg in reversed(_chat_history):
-            w = len(msg["content"].split())
-            if words + w > max_words:
-                break
-            result.insert(0, {"role": msg["role"], "content": msg["content"]})
-            words += w
-        return result
-
-
-def get_full_history() -> List[Dict]:
-    with _lock:
-        return list(_chat_history)
-
-
-def clear_history():
-    with _lock:
-        _chat_history.clear()
-        _reactions.clear()
-
-
-def set_word_limit(limit: int):
-    with _lock:
-        _config.max_words = max(100, limit)
-        _enforce_word_limit()
-
-
-def get_word_count() -> int:
-    with _lock:
-        return sum(len(m["content"].split()) for m in _chat_history)
-
-
-# ============================================================
-# REACCIONES
-# ============================================================
-VALID_REACTIONS = ["👍", "👎", "❤️", "😂", "😮", "😢", "😡", "🎉", "🤔", "👀"]
-
-def add_reaction(msg_id: str, emoji: str, from_user: bool = True) -> bool:
-    if emoji not in VALID_REACTIONS:
-        return False
-    with _lock:
-        if msg_id not in _reactions:
-            _reactions[msg_id] = []
-        if emoji not in _reactions[msg_id]:
-            _reactions[msg_id].append(emoji)
-        return True
-
-
-def remove_reaction(msg_id: str, emoji: str) -> bool:
-    with _lock:
-        if msg_id in _reactions and emoji in _reactions[msg_id]:
-            _reactions[msg_id].remove(emoji)
-            return True
-    return False
-
-
-def get_reactions(msg_id: str) -> List[str]:
-    with _lock:
-        return list(_reactions.get(msg_id, []))
-
-
-def bot_auto_react(msg_id: str) -> Optional[str]:
-    """Bot reacciona aleatoriamente a mensaje de usuario"""
-    import random
-    if random.random() < _config.auto_reaction_probability:
-        emoji = random.choice(VALID_REACTIONS)
-        add_reaction(msg_id, emoji, from_user=False)
-        return emoji
-    return None
+    socketio.on_event('arxbot_estado', ev_estado)
+    socketio.on_event('arxbot_agregar_api', ev_agregar)
+    socketio.on_event('arxbot_quitar_api', ev_quitar)
+    socketio.on_event('arxbot_reprobar_api', ev_reprobar)
+    socketio.on_event('arxbot_config', ev_config)
 
 
-# ============================================================
-# GENERACIÓN DE ARCHIVOS
-# ============================================================
-def generate_file(content: str, filename: str, mime: str = "text/plain") -> Dict:
-    """Genera archivo descargable (el frontend maneja la descarga)"""
-    import base64
-    b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
-    return {
-        "filename": filename,
-        "mime": mime,
-        "data": b64,
-        "size": len(content)
-    }
+def servir_logo():
+    """Bytes del logo (PNG). Se guarda una sola vez en la base de datos como bytes y se sirve desde ahí."""
+    if 'b' in _cache_logo:
+        return _cache_logo['b']
+    datos = None
+    try:
+        conn = _db()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT datos FROM imagenes_perfil WHERE hash = %s LIMIT 1", ('arxbot-logo',))
+            f = cur.fetchone()
+            if f:
+                datos = bytes(f['datos'])
+            else:
+                with open(os.path.join(DIR, 'arxbot_logo.png'), 'rb') as fh:
+                    datos = fh.read()
+                cur.execute("INSERT INTO imagenes_perfil (mime, datos, hash, tamano) VALUES ('image/png', %s, 'arxbot-logo', %s)",
+                            (psycopg2_binary(datos), len(datos)))
+                conn.commit()
+            cur.close()
+        finally:
+            conn.close()
+    except Exception as e:
+        print('ArxBot: logo desde disco (la base no respondió):', repr(e), flush=True)
+        try:
+            with open(os.path.join(DIR, 'arxbot_logo.png'), 'rb') as fh:
+                datos = fh.read()
+        except Exception:
+            datos = b''
+    _cache_logo['b'] = datos
+    return datos
+
+def psycopg2_binary(b):
+    import psycopg2
+    return psycopg2.Binary(b)
 
 
-# ============================================================
-# ESTADO / DEBUG
-# ============================================================
-def get_status() -> Dict:
-    with _lock:
-        return {
-            "config": asdict(_config),
-            "apis": [asdict(a) for a in _api_configs],
-            "models": [asdict(m) for m in _models],
-            "history_messages": len(_chat_history),
-            "history_words": get_word_count(),
-            "word_limit": _config.max_words,
-            "usage": dict(_model_usage)
-        }
+def iniciar(socketio, get_db, sid_a_usuario, registrar_archivo, url_archivo, poner_reaccion, app=None):
+    _ctx.update({'socketio': socketio, 'get_db': get_db, 'sid_a_usuario': sid_a_usuario,
+                 'registrar_archivo': registrar_archivo, 'url_archivo': url_archivo, 'poner_reaccion': poner_reaccion})
+    crear_tablas()
+    _registrar_eventos(socketio)
+    if app is not None:
+        from flask import Response
 
-
-def reset_all():
-    with _lock:
-        _chat_history.clear()
-        _reactions.clear()
-        _model_usage.clear()
-        for m in _models:
-            m.quota_exhausted = False
-            m.error_count = 0
-            m.last_used = 0
-
-
-# ============================================================
-# INICIALIZACIÓN AL IMPORTAR
-# ============================================================
-init_from_env()
+        @app.route('/arxbot/logo.png')
+        def _ruta_logo():
+            return Response(servir_logo(), mimetype='image/png', headers={'Cache-Control': 'public, max-age=86400'})
+    # Tras un reinicio, las claves que se quedaron "comprobando" se vuelven a comprobar.
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT id FROM arxbot_apis WHERE estado = 'validando'")
+        pendientes = [f['id'] for f in cur.fetchall()]
+        cur.close()
+        conn.close()
+        for i in pendientes:
+            threading.Thread(target=validar_api, args=(i,), daemon=True).start()
+    except Exception as e:
+        print('ArxBot: no se pudieron reanudar comprobaciones:', repr(e), flush=True)
